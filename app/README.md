@@ -27,6 +27,12 @@ models and budgets all come from the gateway.
 - **Stop, try again, edit:** stopping also stops the model on the vendor's
   side, so it stops costing.
 - **Budget:** what is left this month is always visible.
+- **Titles:** a new conversation is named by the model, from its first
+  question and answer.
+- **Phones and installing:** laid out for touch on small screens, and it can be
+  installed to the home screen (Settings → App, or "Add to Home Screen" in
+  Safari). The installed app keeps a copy of itself, so it opens without a
+  connection; it never keeps messages or files on the device.
 - **Settings:** language, appearance, text size, default model, send key,
   custom instructions, usage and limits, export and delete.
 - **Vietnamese and English**, Vietnamese by default. Light and dark.

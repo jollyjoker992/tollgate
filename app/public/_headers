@@ -5,3 +5,7 @@
 
 /assets/*
   X-Content-Type-Options: nosniff
+
+/sw.js
+  Cache-Control: no-cache
+  X-Content-Type-Options: nosniff

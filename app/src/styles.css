@@ -451,3 +451,56 @@ button.pill.toggle.on[data-mode] > svg:last-child { opacity: 0.7; }
 .sources li a { color: var(--text); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; overflow-wrap: anywhere; }
 .sources li a:hover { text-decoration-color: currentColor; }
 .sources li span { margin-left: 8px; font-size: 12.5px; }
+
+/* ---- phones, touch, and the installed app ---- */
+html { -webkit-text-size-adjust: 100%; }
+body { overscroll-behavior: none; -webkit-tap-highlight-color: transparent; }
+/* The visible height: what is left once the browser's bars and the keyboard are up. */
+#root { height: var(--app-height, 100dvh); padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+.chat, .signin { padding-bottom: env(safe-area-inset-bottom); }
+.sidebar { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+button, a, select, summary, label { touch-action: manipulation; }
+
+/* Fingers need bigger targets than a mouse pointer, and iOS zooms into any field with text under 16px. */
+@media (pointer: coarse) {
+  input, textarea, select, .model, .row.editing input { font-size: 16px; }
+  button.ghost { width: 40px; height: 40px; }
+  .actions { min-height: 36px; gap: 4px; }
+  .actions .ghost, .code-head .ghost { width: 36px; height: 36px; }
+  .row-more { width: 38px !important; height: 38px !important; }
+  .row-title { min-height: 44px; }
+  .menu button { padding-block: 11px; }
+  .add-menu button { padding-block: 12px; }
+  button.pill { height: 40px; }
+  .account { padding-block: 9px; }
+}
+
+@media (max-width: 760px) {
+  .sidebar { padding-top: calc(12px + env(safe-area-inset-top)); padding-left: calc(12px + env(safe-area-inset-left)); }
+  .chat-head { height: 52px; }
+  .thread { padding-block: 14px 20px; }
+  .chat.empty .composer textarea { min-height: 60px; }
+  .composer { border-radius: 22px; padding: 8px 10px 10px; }
+  /* The arrow alone says "send"; the word costs room the message needs. */
+  .send { width: 40px; padding: 0; justify-content: center; }
+  .send span { display: none; }
+  .add-menu { min-width: 0; width: min(300px, calc(100vw - 44px)); }
+  .fineprint { font-size: 11.5px; padding: 6px 12px 8px; }
+  .prose { line-height: 1.6; }
+  .code pre { font-size: 12.5px; padding: 11px 12px; }
+  .steps { padding: 9px 12px; }
+  .lightbox { padding: 12px; }
+  /* The title stays put, so the menu button beside it never sits on top of the settings scrolling past. */
+  .settings-head { position: sticky; top: 0; z-index: 1; background: var(--canvas); padding-block: 8px; min-height: 52px; }
+  .settings-head h1 { font-size: 20px; }
+}
+
+/* A phone on its side: give the conversation the height. */
+@media (max-height: 480px) and (max-width: 960px) {
+  .chat-head { height: 44px; }
+  .fineprint { display: none; }
+  .chat.empty .composer textarea { min-height: 0; }
+  .welcome { padding-block: 8px 10px; gap: 8px; }
+}
+
+.install-steps { color: var(--muted); font-size: 13.5px; line-height: 1.5; }

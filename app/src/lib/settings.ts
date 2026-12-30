@@ -87,5 +87,12 @@ export function useSettings(): Settings {
 export function isSendKey(e: { key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; nativeEvent?: { isComposing?: boolean } }, sendKey: Settings['sendKey']): boolean {
   if (e.key !== 'Enter' || e.nativeEvent?.isComposing) return false;
   const mod = e.metaKey || e.ctrlKey;
+  // An on-screen keyboard has no Shift+Enter: there Enter starts a new line and the button sends.
+  if (touchOnly()) return mod;
   return sendKey === 'enter' ? !e.shiftKey && !mod : mod;
+}
+
+/** A phone or tablet used by touch alone, with no mouse or trackpad. */
+export function touchOnly(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(hover: none) and (pointer: coarse)').matches;
 }

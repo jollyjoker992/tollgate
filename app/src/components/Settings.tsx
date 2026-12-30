@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../lib/api';
 import { LANGUAGES, setLanguage, useLanguage, useStrings } from '../lib/i18n';
-import { MAX_INSTRUCTIONS, updateSettings, useSettings, type Settings as Prefs } from '../lib/settings';
+import { install, useInstallState } from '../lib/install';
+import { MAX_INSTRUCTIONS, touchOnly, updateSettings, useSettings, type Settings as Prefs } from '../lib/settings';
 import type { Me, Model, Session } from '../lib/types';
 import { BackIcon } from './Icons';
 
@@ -68,6 +69,7 @@ function Meter({ used, total, text }: { used: number; total: number; text: strin
 export function Settings({ session, me, models, onClose, onSignOut, onDeletedAll }: Props) {
   const t = useStrings();
   const prefs = useSettings();
+  const installState = useInstallState();
   const language = useLanguage();
   const set = <K extends keyof Prefs>(key: K, value: Prefs[K]) => updateSettings({ [key]: value });
 
@@ -174,12 +176,15 @@ export function Settings({ session, me, models, onClose, onSignOut, onDeletedAll
               {models.map((m) => <option key={m.id} value={m.id}>{m.id.split('/').pop()}</option>)}
             </select>
           </Row>
-          <Row label={t.sendWith}>
-            <select value={prefs.sendKey} onChange={(e) => set('sendKey', e.target.value as Prefs['sendKey'])} aria-label={t.sendWith} data-setting="send-key">
-              <option value="enter">{t.sendWithEnter}</option>
-              <option value="mod-enter">{t.sendWithModEnter}</option>
-            </select>
-          </Row>
+          {/* On a touch keyboard Enter always starts a new line, so there is nothing to choose. */}
+          {!touchOnly() && (
+            <Row label={t.sendWith}>
+              <select value={prefs.sendKey} onChange={(e) => set('sendKey', e.target.value as Prefs['sendKey'])} aria-label={t.sendWith} data-setting="send-key">
+                <option value="enter">{t.sendWithEnter}</option>
+                <option value="mod-enter">{t.sendWithModEnter}</option>
+              </select>
+            </Row>
+          )}
           <Row label={t.instructions} hint={t.instructionsHint} stacked>
             <textarea value={prefs.instructions} maxLength={MAX_INSTRUCTIONS} rows={4} placeholder={t.instructionsPlaceholder} aria-label={t.instructions}
               data-setting="instructions" onChange={(e) => saveInstructions(e.target.value)} />
@@ -235,12 +240,24 @@ export function Settings({ session, me, models, onClose, onSignOut, onDeletedAll
           </Row>
         </Section>
 
-        <Section title={t.shortcuts}>
-          <Row label={t.shortcutSend}>{prefs.sendKey === 'enter' ? keys('Enter') : keys(mod, 'Enter')}</Row>
-          <Row label={t.shortcutNewLine}>{prefs.sendKey === 'enter' ? keys('Shift', 'Enter') : keys('Enter')}</Row>
-          <Row label={t.shortcutStop}>{keys('Esc')}</Row>
-          <Row label={t.shortcutNewChat}>{keys(mod, 'Shift', 'O')}</Row>
-        </Section>
+        {installState !== 'none' && (
+          <Section title={t.appSection}>
+            <Row label={t.installApp} hint={installState === 'installed' ? undefined : t.installHint}>
+              {installState === 'ready' && <button type="button" className="primary" data-action="install" onClick={() => void install()}>{t.installButton}</button>}
+              {installState === 'installed' && <span className="muted">{t.installed}</span>}
+              {installState === 'manual' && <span className="install-steps">{t.installManual}</span>}
+            </Row>
+          </Section>
+        )}
+
+        {!touchOnly() && (
+          <Section title={t.shortcuts}>
+            <Row label={t.shortcutSend}>{prefs.sendKey === 'enter' ? keys('Enter') : keys(mod, 'Enter')}</Row>
+            <Row label={t.shortcutNewLine}>{prefs.sendKey === 'enter' ? keys('Shift', 'Enter') : keys('Enter')}</Row>
+            <Row label={t.shortcutStop}>{keys('Esc')}</Row>
+            <Row label={t.shortcutNewChat}>{keys(mod, 'Shift', 'O')}</Row>
+          </Section>
+        )}
       </div>
     </div>
   );
