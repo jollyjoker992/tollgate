@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { allowedModels, newApiKey, newId, sha256Hex, tokenMatches } from './auth';
 import { deleteObjects, storageUsed } from './files';
+import { purgeVault } from './vault';
 import { microToUsd, usdToMicro } from './pricing';
 import { quotaFor } from './quota';
 import { PROVIDERS, type AppEnv, type ModelRow, type Provider, type UserRow } from './types';
@@ -146,7 +147,9 @@ admin.get('/users', async (c) => {
   const [year, month] = period.split('-').map(Number) as [number, number];
   const [users, storage, keys, logged] = await c.env.DB.batch([
     c.env.DB.prepare('SELECT * FROM users ORDER BY created_at'),
-    c.env.DB.prepare('SELECT user_id, SUM(bytes) AS n FROM files GROUP BY user_id'),
+    c.env.DB.prepare(
+      `SELECT user_id, SUM(bytes) AS n FROM (SELECT user_id, bytes FROM files UNION ALL SELECT user_id, bytes FROM vault_files) GROUP BY user_id`,
+    ),
     c.env.DB.prepare('SELECT user_id, COUNT(*) AS n FROM api_keys WHERE revoked_at IS NULL GROUP BY user_id'),
     c.env.DB.prepare('SELECT user_id, SUM(cost_micro) AS n FROM usage WHERE created_at >= ? AND created_at < ? GROUP BY user_id')
       .bind(Date.UTC(year, month - 1, 1), Date.UTC(year, month, 1)),
@@ -235,6 +238,7 @@ admin.delete('/users/:id', async (c) => {
     c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(id),
   ])).at(-1);
   await deleteObjects(c.env.FILES, id, owned.map((f) => f.hash));
+  await purgeVault(c.env.DB, c.env.FILES, id);
   return res?.meta.changes ? c.json({ deleted: true }) : missing('user');
 });
 

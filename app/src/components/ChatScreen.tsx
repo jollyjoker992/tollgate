@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEve
 import type { DocFile } from '../lib/documents';
 import { useStrings } from '../lib/i18n';
 import { rememberSidebar, sidebarOpen } from '../lib/storage';
-import type { Session } from '../lib/types';
+import type { Vault } from '../lib/vault';
 import { useChat } from '../useChat';
 import { Composer, type ComposerHandle } from './Composer';
 import { ChevronIcon, CloseIcon, CodeIcon, DownIcon, IdeaIcon, MailIcon, PlanIcon, PlusIcon, SidebarIcon } from './Icons';
@@ -19,9 +19,9 @@ const STARTER_ICONS = [IdeaIcon, MailIcon, CodeIcon, PlanIcon];
 
 const hasFiles = (e: DragEvent) => [...e.dataTransfer.types].includes('Files');
 
-export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut: (why?: string) => void }) {
+export function ChatScreen({ vault, onSignOut, onLock }: { vault: Vault; onSignOut: (why?: string) => void; onLock: () => void }) {
   const t = useStrings();
-  const chat = useChat(session, onSignOut);
+  const chat = useChat(vault, onSignOut);
   const { activeId, messages, busy, open, newChat, stop } = chat;
 
   const [sidebar, setSidebar] = useState(() => sidebarOpen() && !window.matchMedia(NARROW).matches);
@@ -169,7 +169,7 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
               <button type="button" className="ghost" data-action="show-sidebar" onClick={() => toggleSidebar(true)} aria-label={t.showSidebar} title={t.showSidebar}><SidebarIcon /></button>
             </header>
           )}
-          <Settings session={session} me={chat.me} models={chat.models} onClose={closeSettings} onSignOut={() => onSignOut()} onDeletedAll={chat.startAfresh} />
+          <Settings vault={vault} me={chat.me} models={chat.models} onClose={closeSettings} onSignOut={() => onSignOut()} onLock={onLock} onDeletedAll={chat.startAfresh} />
         </main>
       )}
 

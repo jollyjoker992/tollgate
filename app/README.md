@@ -15,7 +15,9 @@ conversations, files, models and budgets all come from the gateway.
 - **Chat** with streamed replies, rendered as markdown with highlighted code,
   tables and copy buttons.
 - **History** in a sidebar, grouped by recency, with search, rename and delete.
-  It lives on the gateway, so it follows the user to any device.
+  It is stored on the gateway, so it follows the user to any device, and it is
+  **encrypted on the device first**, so the gateway cannot read it; see
+  [Encryption](#encryption).
 - **Models:** pick any model the key is allowed to use, per message.
 - **Files:** attach by button, paste or drag and drop; see [Files](#files).
 - **Stop, try again, edit:** stop a reply part-way (this ends the model call
@@ -29,6 +31,45 @@ conversations, files, models and budgets all come from the gateway.
 
 Keys: Enter sends, Shift+Enter makes a new line, Esc stops a reply,
 Ctrl/Cmd+Shift+O starts a new chat.
+
+## Encryption
+
+Chats, their titles, custom instructions and attached images are encrypted in
+the app before they are stored. The server, and whoever runs it, holds only
+ciphertext.
+
+- **Setting up.** On first use the app asks for an encryption passphrase
+  (separate from the sign-in key, which the admin issues and so knows). It
+  then shows a recovery code once.
+- **Another device.** Signing in there asks for the passphrase. "Remember on
+  this device" keeps the key in the browser between visits; leave it off on a
+  shared computer.
+- **Forgotten passphrase.** The recovery code sets a new one. If both are
+  lost, the chats cannot be recovered by anyone. That is the point: nobody
+  else has a way in.
+- **Settings** has change passphrase and "lock this device". Signing out
+  forgets the key on the device.
+
+What it does not hide: each message still passes through the gateway on its
+way to the model, and the model's vendor reads it. Usage (time, model, token
+counts, cost) stays visible to the admin. And because a web app's code comes
+from the server each visit, a dishonest operator could serve code that leaks
+the key; a signed desktop build is the answer for anyone who needs that
+guarantee.
+
+How it is built (`src/lib/crypto.ts`, Web Crypto only):
+
+| Piece | What it is |
+|---|---|
+| Content key | 32 random bytes made on the device. Never stored or sent as it is. |
+| Working keys | Derived from it with HKDF: one for AES-256-GCM encryption, one (HMAC) for naming files. Kept as non-extractable keys, in IndexedDB when remembered. |
+| Key record | The content key locked twice: under the passphrase (PBKDF2-SHA256, 600,000 rounds) and under the recovery code (160 random bits). This is what the server keeps. |
+| Each message, title, file | Encrypted with a fresh nonce and bound to its place (user, conversation, position), so the server cannot swap one for another unnoticed. |
+| File ids | A keyed hash of the content: the same image is stored once, and the id says nothing about it. |
+
+After each turn the app uploads only the messages that changed; an edit or a
+retry replaces the tail. Chats stored before encryption existed are
+encrypted, and their plain copies deleted, the first time the app is opened.
 
 ## Files
 
@@ -121,18 +162,13 @@ npm run deploy           # builds the site and deploys the Worker that serves it
 
 | Call | For |
 |---|---|
-| `POST /v1/chat/completions` (streamed) | Every reply, for every vendor (the gateway translates for Claude). Sent with `x-tollgate-conversation-id` so the gateway stores the turn. |
-| `GET /v1/conversations`, `GET /v1/conversations/<id>?files=inline` | The sidebar, and opening a conversation with its images. |
-| `PATCH`, `DELETE /v1/conversations/<id>` | Rename and delete. |
+| `POST /v1/chat/completions` (streamed) | Every reply, for every vendor (the gateway translates for Claude). The gateway relays it and stores nothing of its content. |
+| `/v1/vault/*` | Everything stored: the locked key, and conversations and images as ciphertext. |
 | `GET /v1/models`, `GET /v1/me` | The model picker; the name and budget. |
-
-Each message is kept exactly as it was first sent or received and sent back
-unchanged as history. The gateway recognises unchanged messages by their
-bytes, so this keeps a continued conversation from being rewritten in storage.
 
 ## Security notes
 
-- The key is kept in the browser's local storage until the user signs out.
+- The sign-in key is kept in the browser's local storage until the user signs out.
   Anything able to run script on the page could read it, so: model output is
   rendered with `react-markdown`, which never inserts raw HTML; links open in
   a new tab without a referrer; and the production build is served with a
@@ -149,8 +185,6 @@ bytes, so this keeps a continued conversation from being rewritten in storage.
 - **PDFs are still read as text here**, even though the gateway can now pass
   PDFs to Claude and OpenAI as files, because Gemini's compatible endpoint
   does not document file input and one behaviour for every model is simpler.
-- **Very image-heavy conversations** (over 32 MB of images) cannot be opened
-  in one read yet.
 - **Sign-in is by pasted key.** Fine for people you issue keys to; a public
   app needs a real sign-in flow on the gateway.
 - **No desktop wrapper yet.** The site is installable as a web app; a Tauri
@@ -159,7 +193,7 @@ bytes, so this keeps a continued conversation from being rewritten in storage.
 ## Layout
 
 ```
-src/lib/         gateway client, streaming, message conversion, image prep,
+src/lib/         gateway client, streaming, encryption and the vault client, image prep,
                  and reading text out of PDF, Office and text files
 src/useChat.ts   all chat state for a signed-in session
 src/components/  sign-in, sidebar, messages, composer
