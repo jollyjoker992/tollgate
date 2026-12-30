@@ -3,7 +3,6 @@ import { MAX_DOCS, MAX_TOTAL_DOC_CHARS, readDocument, type DocFile } from '../li
 import { strings, useStrings, type Strings } from '../lib/i18n';
 import { MAX_IMAGES, prepareImage } from '../lib/images';
 import { isSendKey, useSettings } from '../lib/settings';
-import type { Model } from '../lib/types';
 import { AttachIcon, CloseIcon, FileIcon, SendIcon, StopIcon } from './Icons';
 
 export interface ComposerHandle {
@@ -14,11 +13,10 @@ export interface ComposerHandle {
 
 interface Props {
   ref: Ref<ComposerHandle>;
-  models: Model[];
+  /** The chosen model; nothing can be sent without one. */
   model: string;
   busy: boolean;
   disabled: boolean;
-  onModel: (id: string) => void;
   onSend: (text: string, images: string[], files: DocFile[]) => void;
   onStop: () => void;
   onProblem: (message: string) => void;
@@ -32,7 +30,7 @@ export const sizeOf = (text: string, t: Strings): string => {
   return kb < 1 ? t.characters(text.length) : kb < 100 ? `${kb.toFixed(1)} KB` : `${Math.round(kb)} KB`;
 };
 
-export function Composer({ ref, models, model, busy, disabled, onModel, onSend, onStop, onProblem }: Props) {
+export function Composer({ ref, model, busy, disabled, onSend, onStop, onProblem }: Props) {
   const t = useStrings();
   const { sendKey } = useSettings();
   const [text, setText] = useState('');
@@ -130,6 +128,7 @@ export function Composer({ ref, models, model, busy, disabled, onModel, onSend, 
         value={text}
         rows={1}
         placeholder={t.messagePlaceholder}
+        autoFocus={!window.matchMedia('(pointer: coarse)').matches}
         aria-label={t.message}
         onChange={(e) => setText(e.target.value)}
         onPaste={(e) => {
@@ -149,16 +148,12 @@ export function Composer({ ref, models, model, busy, disabled, onModel, onSend, 
       />
       <div className="composer-bar">
         <input ref={picker} type="file" multiple hidden onChange={(e) => { void addFiles([...(e.target.files ?? [])]); e.target.value = ''; }} />
-        <button type="button" className="ghost" onClick={() => picker.current?.click()} aria-label={t.attachFiles} title={t.attachFiles}><AttachIcon /></button>
-        <select className="model" value={model} onChange={(e) => onModel(e.target.value)} aria-label={t.model} disabled={busy || !models.length}>
-          {!models.length && <option value="">{t.noModelsShort}</option>}
-          {models.map((m) => <option key={m.id} value={m.id}>{m.id.split('/').pop()}</option>)}
-        </select>
+        <button type="button" className="pill" onClick={() => picker.current?.click()} aria-label={t.attachFiles} title={t.attachFiles}><AttachIcon /><span>{t.attach}</span></button>
         <span className="spacer" />
         {busy ? (
-          <button type="button" className="send" onClick={onStop} data-action="stop" aria-label={t.stop} title={t.stopHint}><StopIcon /></button>
+          <button type="button" className="pill send" onClick={onStop} data-action="stop" aria-label={t.stop} title={t.stopHint}><StopIcon /><span>{t.stop}</span></button>
         ) : (
-          <button type="submit" className="send" data-action="send" disabled={!ready} aria-label={t.send} title={t.send}><SendIcon /></button>
+          <button type="submit" className="pill send" data-action="send" disabled={!ready} aria-label={t.send} title={t.send}><SendIcon /><span>{t.send}</span></button>
         )}
       </div>
     </form>

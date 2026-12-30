@@ -24,7 +24,8 @@ function Budget({ me, t }: { me: Me; t: Strings }) {
   const used = me.budget_usd > 0 ? Math.min(100, (me.spent_usd / me.budget_usd) * 100) : 100;
   const state = used >= 100 ? 'bad' : used >= 80 ? 'warn' : '';
   return (
-    <div className={`budget ${state}`} title={t.budgetTitle(usd(me.spent_usd), usd(me.budget_usd), me.period)}>
+    <div className={`budget budget-card ${state}`} title={t.budgetTitle(usd(me.spent_usd), usd(me.budget_usd), me.period)}>
+      <div className="budget-caption">{t.budgetCaption}</div>
       <div className="budget-text">
         <span>{t.budgetLeft(usd(me.remaining_usd))}</span>
         <span className="muted">{t.budgetOf(usd(me.budget_usd))}</span>
@@ -123,13 +124,17 @@ export function Sidebar({ conversations, loaded, activeId, me, onNew, onOpen, on
         <span className="brand">parley</span>
         <button type="button" className="ghost" onClick={onCollapse} aria-label={t.hideSidebar} title={t.hideSidebar}><SidebarIcon /></button>
       </div>
-      <button type="button" className="new-chat" onClick={onNew}><PlusIcon /> {t.newChat}</button>
       <label className="search">
         <SearchIcon />
         <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t.searchChats} aria-label={t.searchChats} />
       </label>
+      <button type="button" className="new-chat" onClick={onNew}>
+        <PlusIcon />
+        <span className="label">{t.newChat}</span>
+        <kbd aria-hidden="true">{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘⇧O' : 'Ctrl⇧O'}</kbd>
+      </button>
 
-      <nav className="history">
+      <nav className="history" aria-label={t.history}>
         {groups.map((group) => (
           <section key={group.label}>
             <h2>{t[group.label]}</h2>

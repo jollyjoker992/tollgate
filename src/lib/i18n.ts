@@ -42,6 +42,7 @@ const en = {
   older: 'Older',
   noMatch: 'No chats match.',
   historyEmpty: 'Your chats will appear here.',
+  history: 'Chat history',
   untitled: 'New chat',
   conversationTitle: 'Conversation title',
   optionsFor: (title: string) => `Options for ${title}`,
@@ -53,6 +54,7 @@ const en = {
   budgetTitle: (spent: string, budget: string, period: string) =>
     `${spent} of ${budget} used in ${new Date(`${period}-01T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })}`,
   budgetUsed: (percent: number) => `${percent}% of this month's budget used`,
+  budgetCaption: 'Budget this month',
   signOut: 'Sign out',
 
   // ---- welcome ----
@@ -101,6 +103,7 @@ const en = {
   messagePlaceholder: 'Message parley',
   message: 'Message',
   attachFiles: 'Attach files',
+  attach: 'Attach',
   model: 'Model',
   noModelsShort: 'No models available',
   stop: 'Stop',
@@ -235,6 +238,7 @@ const vi: Strings = {
   older: 'Cũ hơn',
   noMatch: 'Không tìm thấy cuộc trò chuyện nào.',
   historyEmpty: 'Các cuộc trò chuyện của bạn sẽ hiện ở đây.',
+  history: 'Lịch sử trò chuyện',
   untitled: 'Trò chuyện mới',
   conversationTitle: 'Tên cuộc trò chuyện',
   optionsFor: (title) => `Tùy chọn cho “${title}”`,
@@ -248,6 +252,7 @@ const vi: Strings = {
     return `Đã dùng ${spent} trên ${budget} trong tháng ${Number(month)}/${year}`;
   },
   budgetUsed: (percent) => `Đã dùng ${percent}% ngân sách tháng này`,
+  budgetCaption: 'Ngân sách tháng này',
   signOut: 'Đăng xuất',
 
   // ---- màn hình chào ----
@@ -298,6 +303,7 @@ const vi: Strings = {
   messagePlaceholder: 'Nhắn cho parley',
   message: 'Tin nhắn',
   attachFiles: 'Đính kèm tệp',
+  attach: 'Đính kèm',
   model: 'Mô hình',
   noModelsShort: 'Chưa có mô hình nào',
   stop: 'Dừng',

@@ -5,7 +5,7 @@ import { rememberSidebar, sidebarOpen } from '../lib/storage';
 import type { Session } from '../lib/types';
 import { useChat } from '../useChat';
 import { Composer, type ComposerHandle } from './Composer';
-import { CloseIcon, DownIcon, PlusIcon, SidebarIcon } from './Icons';
+import { ChevronIcon, CloseIcon, CodeIcon, DownIcon, IdeaIcon, MailIcon, PlanIcon, PlusIcon, SidebarIcon } from './Icons';
 import { MessageView } from './MessageView';
 import { Settings } from './Settings';
 import { Sidebar } from './Sidebar';
@@ -13,6 +13,9 @@ import { Sidebar } from './Sidebar';
 const NARROW = '(max-width: 760px)';
 const ROUTE = /^#\/c\/([A-Za-z0-9_-]{8,64})$/;
 const SETTINGS = '#/settings';
+
+/** One icon per starter prompt, in the order the language files list them. */
+const STARTER_ICONS = [IdeaIcon, MailIcon, CodeIcon, PlanIcon];
 
 const hasFiles = (e: DragEvent) => [...e.dataTransfer.types].includes('Files');
 
@@ -172,7 +175,7 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
 
       <main
         hidden={inSettings}
-        className={`chat${dropping ? ' dropping' : ''}`}
+        className={`chat${dropping ? ' dropping' : ''}${empty ? ' empty' : ''}`}
         onDragOver={(e) => { if (hasFiles(e)) { e.preventDefault(); setDropping(true); } }}
         onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false); }}
         onDrop={(e) => { if (hasFiles(e)) { e.preventDefault(); setDropping(false); composer.current?.addFiles([...e.dataTransfer.files]); } }}
@@ -184,29 +187,35 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
               <button type="button" className="ghost" onClick={goNew} aria-label={t.newChat} title={t.newChat}><PlusIcon /></button>
             </>
           )}
-          <h1 title={title}>{title ?? (empty ? '' : t.untitled)}</h1>
+          <label className="model-pick" title={t.model}>
+            <select className="model" value={chat.model} onChange={(e) => chat.setModel(e.target.value)} aria-label={t.model} disabled={busy || !chat.models.length}>
+              {!chat.models.length && <option value="">{t.noModelsShort}</option>}
+              {chat.models.map((m) => <option key={m.id} value={m.id}>{m.id.split('/').pop()}</option>)}
+            </select>
+            <ChevronIcon />
+          </label>
+          {!empty && <h1 title={title}>{title ?? t.untitled}</h1>}
         </header>
 
-        <div className="scroller" ref={scroller} onScroll={onScroll}>
-          {empty ? (
-            <div className="welcome">
-              <h2>{t.greeting(new Date().getHours(), chat.me?.name)}</h2>
-              <p className="muted">
-                {chat.loaded && !chat.models.length ? t.noModels : t.welcomeAsk}
-              </p>
-              <div className="starters">
-                {t.starters.map((s) => <button type="button" key={s} onClick={() => composer.current?.fill(s)}>{s}</button>)}
-              </div>
-            </div>
-          ) : (
+        {/* With no conversation open, the greeting and the composer sit together in the middle of the page. */}
+        {empty ? (
+          <div className="welcome">
+            <div className="mark"><img src="/icon.svg" width="44" height="44" alt="" /><span>parley</span></div>
+            <h2>
+              <strong>{t.greeting(new Date().getHours(), chat.me?.name)}</strong>{' '}
+              <span>{chat.loaded && !chat.models.length ? t.noModels : t.welcomeAsk}</span>
+            </h2>
+          </div>
+        ) : (
+          <div className="scroller" ref={scroller} onScroll={onScroll}>
             <div className="thread">
               {chat.opening && <p className="loading">{t.loadingConversation}</p>}
               {messages.map((m) => (
                 <MessageView key={m.key} message={m} isLast={m.key === lastKey} busy={busy} onRetry={chat.retry} onEdit={chat.edit} onZoom={setZoom} onOpenFile={setViewing} />
               ))}
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         <div className="dock">
           {away && !empty && (
@@ -218,19 +227,23 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
               <button type="button" className="ghost" onClick={chat.dismissNotice} aria-label={t.dismiss}><CloseIcon /></button>
             </div>
           )}
-          <Composer
-            ref={composer}
-            models={chat.models}
-            model={chat.model}
-            busy={busy}
-            disabled={chat.opening}
-            onModel={chat.setModel}
-            onSend={send}
-            onStop={stop}
-            onProblem={chat.setNotice}
-          />
-          <p className="fineprint">{t.fineprint}</p>
+          <Composer ref={composer} model={chat.model} busy={busy} disabled={chat.opening} onSend={send} onStop={stop} onProblem={chat.setNotice} />
         </div>
+
+        {empty && (
+          <div className="starters">
+            {t.starters.map((s, i) => {
+              const StarterIcon = STARTER_ICONS[i % STARTER_ICONS.length]!;
+              return (
+                <button type="button" key={s} onClick={() => composer.current?.fill(s)}>
+                  <i className={`tint tint-${i % 4}`} aria-hidden="true"><StarterIcon /></i>
+                  {s}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <p className="fineprint">{t.fineprint}</p>
         {dropping && <div className="drop-hint">{t.dropHint}</div>}
       </main>
 
