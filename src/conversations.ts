@@ -158,6 +158,7 @@ export async function saveTurn(db: D1Database, t: Turn): Promise<void> {
       }
       reply.stripped = { ...(reply.stripped as object), tollgate_outputs: outputs };
     }
+    if (t.reply.sources?.length) reply.stripped = { ...(reply.stripped as object), tollgate_sources: t.reply.sources };
     if (t.reply.steps?.length) reply.stripped = { ...(reply.stripped as object), tollgate_steps: t.reply.steps };
     adding.push({ seq: t.messages.length, role: 'assistant', original: t.reply.message, ...reply });
   }

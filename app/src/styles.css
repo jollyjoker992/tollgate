@@ -429,3 +429,25 @@ button.pill.toggle:disabled { opacity: 1; cursor: default; }
 .steps li .prose > :first-child { margin-top: 0; }
 .steps li .prose > :last-child { margin-bottom: 0; }
 .steps li::before { content: ''; position: absolute; left: 3px; top: 0.62em; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: 0.55; }
+
+/* ---- the composer's "+" menu and modes ---- */
+.add { position: relative; }
+button.pill.round { width: 36px; padding: 0; justify-content: center; }
+.add-menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 20; min-width: 280px; padding: 6px; display: flex; flex-direction: column; gap: 2px; background: var(--raised); border: 1px solid var(--line); border-radius: 18px; box-shadow: var(--shadow); }
+.add-menu button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 12px; border: 0; border-radius: 12px; background: none; text-align: left; }
+.add-menu button:hover:not(:disabled) { background: var(--hover, rgba(127, 127, 127, 0.12)); }
+.add-menu button:disabled { opacity: 0.5; cursor: default; }
+.add-menu button > svg { flex: none; }
+.add-menu button > span { display: flex; flex-direction: column; min-width: 0; }
+.add-menu b { font-weight: 550; }
+.add-menu small { color: var(--muted); font-size: 12.5px; font-weight: 400; }
+button.pill.toggle.on[data-mode] { padding-right: 9px; }
+button.pill.toggle.on[data-mode] > svg:last-child { opacity: 0.7; }
+
+/* Sources of a researched reply. */
+.sources { margin: 14px 0 4px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13.5px; }
+.sources h4 { margin: 0 0 8px; font-size: 12.5px; font-weight: 550; color: var(--muted); letter-spacing: 0.01em; }
+.sources ol { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 5px; color: var(--muted); }
+.sources li a { color: var(--text); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; overflow-wrap: anywhere; }
+.sources li a:hover { text-decoration-color: currentColor; }
+.sources li span { margin-left: 8px; font-size: 12.5px; }

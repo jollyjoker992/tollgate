@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, streamChat } from './lib/api';
 import { strings } from './lib/i18n';
-import { assistantMessage, fromWire, jobMessage, toHistory, userMessage, withJobFiles } from './lib/messages';
+import { assistantMessage, fromWire, jobMessage, toHistory, userMessage, withJobFiles, withModes } from './lib/messages';
 import { settings } from './lib/settings';
 import { lastModel, rememberModel } from './lib/storage';
 import type { DocFile } from './lib/documents';
-import type { ChatMessage, ConversationMeta, Me, Model, OutputFile, Session, WireMessage } from './lib/types';
+import type { Activity, ChatMessage, ConversationMeta, Me, Mode, Model, OutputFile, Session, WireMessage } from './lib/types';
+
+/** Image models make pictures and cannot chat: they are kept out of the model picker and used by "Create image". */
+const isImageModel = (m: Model): boolean => m.owned_by === 'openai' && /image/i.test(m.id);
 
 const message = (e: unknown): string => (e instanceof Error && e.message ? e.message : strings().somethingWrong);
 
@@ -16,6 +19,7 @@ const message = (e: unknown): string => (e instanceof Error && e.message ? e.mes
 export function useChat(session: Session, onSignedOut: (why: string) => void) {
   const [me, setMe] = useState<Me | null>(null);
   const [models, setModels] = useState<Model[]>([]);
+  const [imageModel, setImageModel] = useState('');
   const [model, setModelState] = useState('');
   const [conversations, setConversations] = useState<ConversationMeta[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -32,6 +36,8 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
     messages, activeId, model, busy, models,
     abort: null as AbortController | null,
     opens: 0,
+    /** The model used by "Create image"; empty if the user has none. */
+    imageModel: '',
     /**
      * The open conversation's system message (the user's custom instructions
      * as they were when it started). Sent back unchanged every turn, so the
@@ -76,8 +82,11 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         if (cancelled) return;
         setMe(who);
         setConversations(list);
-        setModels(available);
-        setModelState((current) => current || startingModel(available));
+        const chatModels = available.filter((m) => !isImageModel(m));
+        live.current.imageModel = available.find(isImageModel)?.id ?? '';
+        setImageModel(live.current.imageModel);
+        setModels(chatModels);
+        setModelState((current) => current || startingModel(chatModels));
       } catch (e) {
         if (!cancelled) fail(e);
       } finally {
@@ -129,9 +138,10 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         const first = stored.messages[0]?.message;
         live.current.system = first?.role === 'system' ? first : null;
         setMessages(
-          stored.messages.map((m) => fromWire(m.message, m.model, m.complete !== false)).filter((m): m is ChatMessage => m !== null),
+          withModes(stored.messages.map((m) => fromWire(m.message, m.model, m.complete !== false)).filter((m): m is ChatMessage => m !== null)),
         );
-        setWantedModel(stored.model);
+        // A chat whose last turn made a picture is continued with the chat model in use, not the image model.
+        if (stored.model !== live.current.imageModel) setWantedModel(stored.model);
       } catch (e) {
         if (token !== live.current.opens) return;
         if (e instanceof ApiError && e.status === 404) {
@@ -195,7 +205,9 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         jobLast = withJobFiles(asked.wire, await Promise.all(files.map(async (file) => ({ name: file.name, dataUrl: await dataUrl(file) }))));
       }
 
-      const reply = assistantMessage('', [], 'streaming', live.current.model);
+      const mode = asked.mode === 'image' && !live.current.imageModel ? undefined : asked.mode;
+      const using = mode === 'image' ? live.current.imageModel : live.current.model;
+      const reply = assistantMessage('', [], 'streaming', using);
       setMessages([...history, reply]);
       setBusy(true);
       setNotice(null);
@@ -206,13 +218,14 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       const images: string[] = [];
       const outputs: OutputFile[] = [];
       const steps: string[] = [];
-      let working = false;
+      let sources: { url: string; title: string }[] = [];
+      let working: Activity | undefined = mode === 'image' ? 'image' : undefined;
       let frame = 0;
       const paint = (state: ChatMessage['state'], error?: string) =>
         setMessages((current) =>
           current.map((m) =>
             m.key === reply.key
-              ? { ...m, text, images: [...images], state, error, wire: { role: 'assistant', content: text }, outputs: outputs.length ? [...outputs] : undefined, steps: steps.length ? [...steps] : undefined, working: working && state === 'streaming' }
+              ? { ...m, text, images: [...images], state, error, wire: { role: 'assistant', content: text }, outputs: outputs.length ? [...outputs] : undefined, steps: steps.length ? [...steps] : undefined, sources: sources.length ? sources : undefined, working: state === 'streaming' ? working : undefined }
               : m,
           ),
         );
@@ -227,14 +240,24 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       try {
         await streamChat(session, {
           conversationId,
-          model: live.current.model,
+          model: using,
+          research: mode === 'research',
+          image: mode === 'image',
+          onReplace: (whole) => {
+            text = whole;
+            schedule();
+          },
+          onSources: (list) => {
+            sources = list;
+            schedule();
+          },
           messages: [...(live.current.system ? [live.current.system] : []), ...(jobLast ? [...toHistory(history.slice(0, -1)), jobLast] : toHistory(history))],
           codeExecution: Boolean(jobLast),
-          onWorking: () => {
+          onWorking: (what) => {
             // What was said so far was a step on the way, not the answer.
             if (text.trim()) steps.push(text.trim());
             text = '';
-            working = true;
+            working = what;
             schedule();
           },
           onFiles: (files) => {
@@ -243,11 +266,12 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
           },
           signal: abort.signal,
           onText: (chunk) => {
-            working = false;
+            working = undefined;
             text += chunk;
             schedule();
           },
           onImage: (url) => {
+            working = undefined;
             images.push(url);
             schedule();
           },
@@ -272,7 +296,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
   );
 
   const send = useCallback(
-    (text: string, images: string[], files: DocFile[] = [], job: File[] | null = null) => {
+    (text: string, images: string[], files: DocFile[] = [], job: File[] | null = null, mode: Mode | null = null) => {
       const now = live.current;
       if (now.busy || !now.model || (!text && !images.length && !files.length && !job?.length)) return;
       let id = now.activeId;
@@ -292,6 +316,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         message = jobMessage(text, images, job.map((f) => ({ name: f.name, size: f.size })));
         jobFiles.current.set(message.key, job);
       }
+      if (mode) message.mode = mode;
       void run([...now.messages.filter((m) => m.state !== 'error'), message], id, title);
     },
     [run],
@@ -318,6 +343,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         const files = jobFiles.current.get(original.key);
         if (files) jobFiles.current.set(edited.key, files);
       }
+      if (original.mode) edited.mode = original.mode;
       void run([...now.messages.slice(0, index), edited], now.activeId);
     },
     [run],
@@ -358,7 +384,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
 
   return {
     startAfresh,
-    me, models, model, setModel, conversations, loaded,
+    me, models, model, setModel, imageModel, conversations, loaded,
     activeId, messages, opening, busy, notice, dismissNotice: () => setNotice(null), setNotice,
     newChat, open, send, stop, retry, edit, rename, remove,
   };

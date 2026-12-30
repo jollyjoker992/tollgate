@@ -131,3 +131,45 @@ export function producedFileIds(block: any): string[] {
   if (block?.type !== 'bash_code_execution_tool_result' || !Array.isArray(block.content?.content)) return [];
   return block.content.content.map((entry: any) => entry?.file_id).filter((id: unknown): id is string => typeof id === 'string');
 }
+
+// ---- research: Claude searches the web ----------------------------------------------------
+
+/** Basic web search, called directly: available on every Claude model. */
+export const WEB_SEARCH_TOOL = { type: 'web_search_20250305', name: 'web_search', max_uses: 15 };
+/** What Anthropic charges per web search, in millionths of a dollar ($10 per 1,000). */
+export const WEB_SEARCH_MICRO = 10_000;
+
+export const RESEARCH_INSTRUCTIONS = [
+  'The user asked for researched, up-to-date information. Search the web before answering, several times and from different angles when the question is broad, and check important claims against more than one source.',
+  'Before each search, say in one short sentence what you are looking for.',
+  'Then write a well-organised answer in the user\'s language: the conclusion first, then the detail, with dates for anything time-sensitive. Say plainly what you could not confirm or where sources disagree.',
+].join('\n');
+
+export interface Source {
+  url: string;
+  title: string;
+}
+
+/** Collects the web pages a research reply drew on, from the stream's events: cited ones first. */
+export class Sources {
+  private cited = new Map<string, Source>();
+  private found = new Map<string, Source>();
+
+  event(event: any): void {
+    if (event?.type === 'content_block_start' && event.content_block?.type === 'web_search_tool_result' && Array.isArray(event.content_block.content)) {
+      for (const result of event.content_block.content) this.add(this.found, result);
+    } else if (event?.type === 'content_block_delta' && event.delta?.type === 'citations_delta') {
+      this.add(this.cited, event.delta.citation);
+    }
+  }
+
+  private add(to: Map<string, Source>, item: any): void {
+    if (typeof item?.url !== 'string' || !/^https?:\/\//.test(item.url) || to.has(item.url)) return;
+    to.set(item.url, { url: item.url, title: typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 200) : item.url });
+  }
+
+  /** The pages the answer cites; if it cites none, the pages the searches found. */
+  list(): Source[] {
+    return [...(this.cited.size ? this.cited : this.found).values()].slice(0, 30);
+  }
+}

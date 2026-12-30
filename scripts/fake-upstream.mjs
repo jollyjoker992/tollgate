@@ -59,6 +59,69 @@ export function startFakeUpstream(port) {
       return res.end(JSON.stringify({ id: fileRoute[1], filename: file.filename, mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', downloadable: file.generated }));
     }
 
+    // ---- OpenAI research: the Responses API with web search ----
+    if (req.url === '/responses' || req.url === '/v1/responses') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const send = (e) => res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+      const answer = 'Thủ đô là Hà Nội 🙂. It has 8 million people.';
+      const first = [...'Thủ đô là Hà Nội 🙂.'].length;
+      const annotations = [
+        { type: 'url_citation', start_index: 0, end_index: first, url: 'https://www.example.org/capital', title: 'Capital facts' },
+        { type: 'url_citation', start_index: first + 1, end_index: [...answer].length, url: 'https://stats.example.com/people(2026)', title: 'Population' },
+      ];
+      const output = [
+        { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'search', queries: ['capital'], sources: [{ type: 'url', url: 'https://www.example.org/capital' }, { type: 'url', url: 'https://unused.example.net/' }] } },
+        { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: answer, annotations }] },
+      ];
+      send({ type: 'response.created', response: { id: 'resp_1', model: 'gpt-test-2026', status: 'in_progress' } });
+      send({ type: 'response.output_item.added', output_index: 0, item: { type: 'web_search_call', id: 'ws_1', status: 'in_progress' } });
+      send({ type: 'response.web_search_call.searching', output_index: 0, item_id: 'ws_1' });
+      send({ type: 'response.web_search_call.completed', output_index: 0, item_id: 'ws_1' });
+      for (const piece of answer.match(/[\s\S]{1,9}/gu)) send({ type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: piece });
+      send({ type: 'response.completed', response: { id: 'resp_1', model: 'gpt-test-2026', status: 'completed', output, usage: { input_tokens: 150, input_tokens_details: { cached_tokens: 50 }, output_tokens: 20, total_tokens: 170 }, tool_usage: { web_search: { num_requests: 1 } } } });
+      return res.end();
+    }
+
+    // ---- image creation ----
+    if (req.url === '/images/generations' || req.url === '/v1/images/generations') {
+      if (/forbidden/.test(body.prompt)) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'Your request was rejected by the safety system.', type: 'image_generation_user_error' } })); }
+      res.on('close', () => { if (!res.writableEnded) cutOff.push('image'); });
+      if (/slow/.test(body.prompt)) await sleep(6000);
+      if (res.destroyed) return;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ created: 1, model: `${body.model}-2026-09-08`, output_format: 'png', data: [{ b64_json: Buffer.concat([Buffer.from('PNG:' + body.prompt + ':'), Buffer.alloc(5000, 7)]).toString('base64') }], usage: { input_tokens: 40, output_tokens: 2000, total_tokens: 2040 } }));
+    }
+
+    // ---- research: two web searches, then a cited answer ----
+    if (req.url === '/v1/messages' && body.tools?.some((t) => t.name === 'web_search')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const send = (e) => res.write(`data: ${JSON.stringify(e)}\n\n`);
+      const text = (index, value, citation) => {
+        send({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+        if (citation) send({ type: 'content_block_delta', index, delta: { type: 'citations_delta', citation } });
+        send({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: value } });
+        send({ type: 'content_block_stop', index });
+      };
+      const search = (index, id, results) => {
+        send({ type: 'content_block_start', index, content_block: { type: 'server_tool_use', id, name: 'web_search' } });
+        send({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: '{"query":"q"}' } });
+        send({ type: 'content_block_stop', index });
+        send({ type: 'content_block_start', index: index + 1, content_block: { type: 'web_search_tool_result', tool_use_id: id, content: results.map((r) => ({ type: 'web_search_result', ...r, encrypted_content: 'enc' })) } });
+        send({ type: 'content_block_stop', index: index + 1 });
+      };
+      const A = { url: 'https://example.org/report', title: 'Annual report' }, B = { url: 'https://example.com/news', title: 'News item' }, C = { url: 'https://example.net/unused', title: 'Not cited' };
+      send({ type: 'message_start', message: { id: 'msg_research', model: 'claude-test-0001', usage: { input_tokens: USAGE.input, output_tokens: 1 } } });
+      text(0, 'Looking for the latest figures.');
+      search(1, 'srvtoolu_a', [A, C]);
+      text(3, 'Checking a second source.');
+      search(4, 'srvtoolu_b', [B]);
+      text(6, 'The figure is 42', { type: 'web_search_result_location', ...A, cited_text: '42', encrypted_index: 'x' });
+      text(7, ', confirmed elsewhere.', { type: 'web_search_result_location', ...B, cited_text: 'confirmed', encrypted_index: 'y' });
+      send({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: USAGE.output, server_tool_use: { web_search_requests: 2 } } });
+      send({ type: 'message_stop' });
+      return res.end();
+    }
+
     // ---- a code-execution job: "merges" the uploaded files into one ----
     if (req.url === '/v1/messages' && body.tools?.some((t) => t.name === 'code_execution')) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });

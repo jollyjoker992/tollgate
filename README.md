@@ -166,6 +166,28 @@ Token use is metered as usual. Container time is billed by Anthropic to the
 gateway owner (free up to a monthly allowance, then per container-hour) and is
 not charged against a user's budget.
 
+## Research and image creation
+
+Two more switches on `/v1/chat/completions`, both used by the chat app's "+" menu:
+
+- `"tollgate_research": true` (Claude and OpenAI models, streamed): the model
+  searches the web before answering. Claude gets Anthropic's web search tool;
+  an OpenAI model is asked through OpenAI's Responses API with its `web_search`
+  tool, and its citations are put into the answer as links
+  (`delta.tollgate_text` carries the answer again with them in place). The stream carries
+  `delta.tollgate_status: "searching"` while a search runs and, near the end,
+  `delta.sources: [{ url, title }]` with the pages the answer cites. Stored
+  replies keep them as `tollgate_sources`. Each search is charged to the user
+  at $10 per 1,000 (what both vendors charge) on top of tokens.
+- `"tollgate_image": true` (OpenAI image models, e.g. `openai/gpt-image-2.6-flare`):
+  the last user message is sent as the prompt to OpenAI's `/images/generations`.
+  The picture comes back as `delta.images` (or `message.images` when not
+  streamed) and is stored with the conversation like any other file. Cost is
+  metered from the token counts OpenAI reports, at the prices set for the model.
+
+The app offers "Create image" only when the user is allowed a model whose id
+contains `image` from OpenAI; such models are left out of the chat model picker.
+
 ## Conversation history
 
 Storage is opt-in per request. Send a conversation id of your choosing

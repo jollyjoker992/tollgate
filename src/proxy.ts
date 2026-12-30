@@ -6,7 +6,11 @@ import { errorResponse } from './errors';
 import { costMicro, microToUsd } from './pricing';
 import { upstreamHeaders, upstreamUrl } from './providers';
 import { quotaFor } from './quota';
-import { CODE_EXECUTION_TOOL, deleteJobFiles, encode, fetchJobFile, JOB_API_VERSION, JOB_INSTRUCTIONS, MAX_JOB_ROUNDS, producedFileIds, takeJobFiles, uploadJobFile, type JobFile } from './sandbox';
+import { ResearchStream, toResponsesRequest } from './openai-research';
+import {
+  CODE_EXECUTION_TOOL, deleteJobFiles, encode, fetchJobFile, JOB_API_VERSION, JOB_INSTRUCTIONS, MAX_JOB_ROUNDS, producedFileIds,
+  RESEARCH_INSTRUCTIONS, Sources, takeJobFiles, uploadJobFile, WEB_SEARCH_MICRO, WEB_SEARCH_TOOL, type JobFile,
+} from './sandbox';
 import { ReplyCollector, replyFromBody, type Reply } from './transcript';
 import type { Api, AppEnv, ModelRow, Provider } from './types';
 import { estimateTokens, StreamMeter, usageFromBody, ZERO_USAGE, type Usage } from './usage';
@@ -170,6 +174,24 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
     jobFiles = taken.files;
   }
 
+  // Research: Claude searches the web before answering, and the pages it used come back with the reply.
+  const research = body.tollgate_research === true;
+  if (research) {
+    if (api !== 'chat' || (model.provider !== 'anthropic' && model.provider !== 'openai')) return errorResponse(api, 400, 'invalid_request_error', 'Research is available for Claude and OpenAI models on /v1/chat/completions.');
+    if (body.stream !== true) return errorResponse(api, 400, 'invalid_request_error', 'Research must be streamed.');
+  }
+
+  // Image creation: the last user message is the prompt for an OpenAI image model.
+  const image = body.tollgate_image === true;
+  let imagePrompt = '';
+  if (image) {
+    if (api !== 'chat' || model.provider !== 'openai') return errorResponse(api, 400, 'invalid_request_error', 'Image creation is available for OpenAI image models on /v1/chat/completions.');
+    const last = Array.isArray(body.messages) ? [...body.messages].reverse().find((m: any) => m?.role === 'user') : null;
+    const parts = typeof last?.content === 'string' ? [last.content] : Array.isArray(last?.content) ? last.content.filter((p: any) => p?.type === 'text').map((p: any) => String(p.text ?? '')) : [];
+    imagePrompt = parts.join('\n').trim().slice(0, 32_000);
+    if (!imagePrompt) return errorResponse(api, 400, 'invalid_request_error', 'Describe the image to create.');
+  }
+
   let outgoing = body;
   if (translate) {
     const translated = toAnthropicRequest(body);
@@ -210,8 +232,8 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
   }
 
   /** Settles the reservation with the real cost, writes the usage record, and stores the turn. */
-  const finish = async (status: number, usage: Usage, complete: boolean, reply: Reply | null = null): Promise<void> => {
-    const cost = costMicro(usage, model);
+  const finish = async (status: number, usage: Usage, complete: boolean, reply: Reply | null = null, extraMicro = 0): Promise<void> => {
+    const cost = costMicro(usage, model) + extraMicro;
     await quota.commit(requestId, cost);
     await c.env.DB.prepare(
       `INSERT INTO usage (id, user_id, key_id, model_id, endpoint, status, stream, complete,
@@ -239,8 +261,175 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
   // Aborting this ends the vendor call, which is how a client's Stop reaches the model.
   const vendorCall = new AbortController();
 
-  if (jobFiles) {
-    const files = jobFiles;
+  if (image) {
+    // One call to the image endpoint; the picture goes back in the chat format.
+    const created = Math.floor(started / 1000);
+    const encoder = new TextEncoder();
+    let out!: ReadableStreamDefaultController<Uint8Array>;
+    let gone = false;
+    const readable = new ReadableStream<Uint8Array>({
+      start(controller) {
+        out = controller;
+      },
+      cancel() {
+        gone = true;
+        vendorCall.abort();
+      },
+    });
+    const send = (text: string) => {
+      if (gone) return;
+      try {
+        out.enqueue(encoder.encode(text));
+      } catch {
+        gone = true;
+        vendorCall.abort();
+      }
+    };
+    const chunk = (delta: Record<string, any>, finishReason: string | null = null) =>
+      `data: ${JSON.stringify({ id: requestId, object: 'chat.completion.chunk', created, model: model.id, choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+
+    const make = async (): Promise<{ status: number; usage: Usage; reply: Reply | null; error?: string }> => {
+      const upstream = await fetch(upstreamUrl(c.env, 'openai', 'images'), {
+        method: 'POST',
+        signal: vendorCall.signal,
+        headers: upstreamHeaders(c.env, 'openai', c.req.raw.headers),
+        body: JSON.stringify({ model: outgoing.model, prompt: imagePrompt, n: 1, safety_identifier: outgoing.safety_identifier }),
+      });
+      const answer: any = await upstream.json().catch(() => null);
+      const data = answer?.data?.[0]?.b64_json;
+      if (!upstream.ok || typeof data !== 'string') {
+        const message = typeof answer?.error?.message === 'string' ? answer.error.message : 'The image could not be created.';
+        return { status: upstream.ok ? 502 : upstream.status, usage: ZERO_USAGE, reply: null, error: message };
+      }
+      const usage: Usage = { ...ZERO_USAGE, input: Number(answer.usage?.input_tokens) || 0, output: Number(answer.usage?.output_tokens) || 0 };
+      const url = `data:image/${typeof answer.output_format === 'string' ? answer.output_format : 'png'};base64,${data}`;
+      const message = { role: 'assistant', content: '', images: [{ type: 'image_url', image_url: { url } }] };
+      return { status: 200, usage, reply: { message, vendorId: null, model: typeof answer.model === 'string' ? answer.model : null, stopReason: 'stop' } };
+    };
+
+    if (!stream) {
+      const made = await make().catch(() => ({ status: 502, usage: ZERO_USAGE, reply: null, error: 'The image could not be created.' }));
+      settle(made.status, made.usage, made.status === 200, conversationId !== null ? made.reply : null);
+      if (!made.reply) return errorResponse(api, made.status, 'api_error', made.error ?? 'The image could not be created.');
+      return c.json({
+        id: requestId, object: 'chat.completion', created, model: model.id,
+        choices: [{ index: 0, message: made.reply.message, finish_reason: 'stop' }],
+        usage: { prompt_tokens: made.usage.input, completion_tokens: made.usage.output, total_tokens: made.usage.input + made.usage.output },
+      }, 200, { 'x-tollgate-request-id': requestId });
+    }
+
+    c.executionCtx.waitUntil(
+      (async () => {
+        send(chunk({ role: 'assistant', content: '' }) + chunk({ tollgate_status: 'drawing' }));
+        // Nothing arrives while the picture is made: keep the connection open, and notice a client that left.
+        const keepAlive = setInterval(() => send(': keep-alive\n\n'), 1000);
+        let made: Awaited<ReturnType<typeof make>>;
+        try {
+          made = await make();
+        } catch {
+          made = { status: 502, usage: ZERO_USAGE, reply: null, error: 'The image could not be created.' };
+        }
+        clearInterval(keepAlive);
+        if (made.reply) {
+          send(chunk({ images: made.reply.message.images }) + chunk({}, 'stop'));
+          if (callerWantsUsage) {
+            const usage = { prompt_tokens: made.usage.input, completion_tokens: made.usage.output, total_tokens: made.usage.input + made.usage.output };
+            send(`data: ${JSON.stringify({ id: requestId, object: 'chat.completion.chunk', created, model: model.id, choices: [], usage })}\n\n`);
+          }
+        } else if (!gone) {
+          send(`data: ${JSON.stringify({ error: { message: made.error, type: 'api_error', param: null, code: 'api_error' } })}\n\n`);
+        }
+        send('data: [DONE]\n\n');
+        await finish(made.status, made.usage, made.status === 200 && !gone, conversationId !== null && !gone ? made.reply : null).catch((e) => console.error('settle failed', requestId, e));
+        try {
+          out.close();
+        } catch {
+          // already closed by the client leaving
+        }
+      })(),
+    );
+    const headers = new Headers({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-tollgate-request-id': requestId });
+    if (conversationId !== null) headers.set(CONVERSATION_HEADER, conversationId);
+    return new Response(readable, { headers });
+  }
+
+  if (research && model.provider === 'openai') {
+    // OpenAI offers web search on its Responses API: ask there, answer in the chat format.
+    const encoder = new TextEncoder();
+    let out!: ReadableStreamDefaultController<Uint8Array>;
+    let gone = false;
+    const readable = new ReadableStream<Uint8Array>({
+      start(controller) {
+        out = controller;
+      },
+      cancel() {
+        gone = true;
+        vendorCall.abort();
+      },
+    });
+    const send = (bytes: Uint8Array) => {
+      if (gone || !bytes.length) return;
+      try {
+        out.enqueue(bytes);
+      } catch {
+        gone = true;
+        vendorCall.abort();
+      }
+    };
+    const turn = new ResearchStream(callerWantsUsage, Math.floor(started / 1000), requestId);
+
+    c.executionCtx.waitUntil(
+      (async () => {
+        let status = 200;
+        // Searches can take a while with nothing to send: keep the connection open, and notice a client that left.
+        const keepAlive = setInterval(() => send(encoder.encode(': keep-alive\n\n')), 1000);
+        try {
+          const upstream = await fetch(upstreamUrl(c.env, 'openai', 'responses'), {
+            method: 'POST',
+            signal: vendorCall.signal,
+            headers: upstreamHeaders(c.env, 'openai', c.req.raw.headers),
+            body: JSON.stringify(toResponsesRequest(outgoing)),
+          });
+          if (!upstream.ok || !upstream.body) {
+            status = upstream.status;
+            const answer: any = await upstream.json().catch(() => null);
+            const message = typeof answer?.error?.message === 'string' ? answer.error.message : 'The research could not be completed.';
+            send(encoder.encode(`data: ${JSON.stringify({ error: { message, type: 'api_error', param: null, code: 'api_error' } })}\n\n`));
+          } else {
+            const reader = upstream.body.getReader();
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done || gone) break;
+              send(turn.push(value));
+            }
+            if (turn.failed) status = 502;
+          }
+        } catch (e) {
+          if (!gone && !vendorCall.signal.aborted) {
+            console.error('research failed', requestId, e);
+            status = 502;
+            send(encoder.encode(`data: ${JSON.stringify({ error: { message: 'The research could not be completed. Please try again.', type: 'api_error', param: null, code: 'api_error' } })}\n\n`));
+          }
+        } finally {
+          clearInterval(keepAlive);
+          send(turn.end());
+          const reply = conversationId !== null && status === 200 ? turn.reply() : null;
+          await finish(status, turn.usage(), turn.complete && !gone, reply, turn.searches * WEB_SEARCH_MICRO).catch((e) => console.error('settle failed', requestId, e));
+          try {
+            out.close();
+          } catch {
+            // already closed by the client leaving
+          }
+        }
+      })(),
+    );
+    const headers = new Headers({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-tollgate-request-id': requestId });
+    if (conversationId !== null) headers.set(CONVERSATION_HEADER, conversationId);
+    return new Response(readable, { headers });
+  }
+
+  if (jobFiles || research) {
+    const files = jobFiles ?? [];
     // The response body. `cancel` runs as soon as the client goes away, which
     // ends the vendor call at once instead of when the next piece is written.
     let out!: ReadableStreamDefaultController<Uint8Array>;
@@ -263,6 +452,8 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
         const produced: string[] = [];
         const total: Usage = { ...ZERO_USAGE };
         const results: JobFile[] = [];
+        const sources = new Sources();
+        let searches = 0;
         let complete = true;
         let status = 200;
         const send = async (bytes: Uint8Array) => {
@@ -285,12 +476,12 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
           const request: Record<string, any> = {
             ...outgoing,
             stream: true,
-            tools: [CODE_EXECUTION_TOOL],
-            system: outgoing.system ? `${outgoing.system}\n\n${JOB_INSTRUCTIONS}` : JOB_INSTRUCTIONS,
+            tools: [...(jobFiles ? [CODE_EXECUTION_TOOL] : []), ...(research ? [WEB_SEARCH_TOOL] : [])],
+            system: [outgoing.system, jobFiles ? JOB_INSTRUCTIONS : null, research ? RESEARCH_INSTRUCTIONS : null].filter(Boolean).join('\n\n'),
             messages: [...outgoing.messages],
           };
           const ask = request.messages.at(-1);
-          request.messages[request.messages.length - 1] = { ...ask, content: [...ask.content, ...uploaded.map((id) => ({ type: 'container_upload', file_id: id }))] };
+          if (uploaded.length) request.messages[request.messages.length - 1] = { ...ask, content: [...ask.content, ...uploaded.map((id) => ({ type: 'container_upload', file_id: id }))] };
           const headers = upstreamHeaders(c.env, 'anthropic', c.req.raw.headers);
           headers.set('anthropic-version', JOB_API_VERSION);
 
@@ -304,8 +495,12 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
             // Keep what this call returned: a paused turn is continued by sending it back.
             const blocks = new ReplyCollector('messages');
             let stop: string | null = null;
+            let searched = 0;
             const meter = new StreamMeter('messages', (event) => {
               blocks.event(event);
+              sources.event(event);
+              const count = event.usage?.server_tool_use?.web_search_requests;
+              if (typeof count === 'number') searched = count;
               const container = event.message?.container?.id ?? event.delta?.container?.id ?? event.container?.id;
               if (typeof container === 'string') request.container = container;
               if (event.type === 'message_delta' && event.delta?.stop_reason) stop = event.delta.stop_reason;
@@ -325,6 +520,7 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
             total.cacheRead += used.usage.cacheRead;
             total.cacheWrite += used.usage.cacheWrite;
             complete &&= used.complete;
+            searches += searched;
             if (stop !== 'pause_turn') break;
             request.messages = [...request.messages, { role: 'assistant', content: blocks.result()?.message.content ?? [] }];
           }
@@ -334,13 +530,15 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
               const file = await fetchJobFile(c.env, id);
               if (file) results.push(file);
             }
+            // Sources must be shown with an answer built on web results.
+            if (sources.list().length) await send(chat.custom({ sources: sources.list() }));
             if (results.length) await send(chat.custom({ files: results.map((f) => ({ name: f.name, type: f.type, data: encode(f.bytes) })) }));
           }
         } catch (e) {
           if (!gone && !vendorCall.signal.aborted) {
-            console.error('file job failed', requestId, e);
+            console.error('tool run failed', requestId, e);
             status = 502;
-            await problem('The files could not be processed. Please try again.');
+            await problem(jobFiles ? 'The files could not be processed. Please try again.' : 'The research could not be completed. Please try again.');
           }
           complete = false;
         } finally {
@@ -350,7 +548,8 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
           await deleteJobFiles(c.env, [...uploaded, ...produced]);
           const reply = conversationId !== null ? chat.reply() : null;
           if (reply && results.length) reply.outputs = results;
-          await finish(status, total, complete && !gone, reply).catch((e) => console.error('settle failed', requestId, e));
+          if (reply && sources.list().length) reply.sources = sources.list();
+          await finish(status, total, complete && !gone, reply, searches * WEB_SEARCH_MICRO).catch((e) => console.error('settle failed', requestId, e));
           try {
             out.close();
           } catch {

@@ -138,9 +138,22 @@ export const MessageView = memo(function MessageView({ message, isLast, busy, on
       )}
       {message.text && <Markdown text={message.text} />}
       {streaming && (message.working || !message.text) && (
-        <div className="thinking" role="status" aria-label={message.working ? t.workingOnFiles : t.writing}>
+        <div className="thinking" role="status" aria-label={message.working ? t.busyWith[message.working] : t.writing}>
           <i /><i /><i />
-          {message.working && <span>{t.workingOnFiles}</span>}
+          {message.working && <span>{t.busyWith[message.working]}</span>}
+        </div>
+      )}
+      {message.sources && message.sources.length > 0 && (
+        <div className="sources">
+          <h4>{t.sources}</h4>
+          <ol>
+            {message.sources.map((source, i) => (
+              <li key={i}>
+                <a href={source.url} target="_blank" rel="noopener noreferrer nofollow">{source.title}</a>
+                <span>{new URL(source.url).hostname.replace(/^www\./, '')}</span>
+              </li>
+            ))}
+          </ol>
         </div>
       )}
       {message.outputs && message.outputs.length > 0 && (

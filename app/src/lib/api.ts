@@ -1,6 +1,6 @@
 import { strings } from './i18n';
 import { sseEvents } from './sse';
-import type { ConversationMeta, Me, Model, Session, WireMessage } from './types';
+import type { ConversationMeta, Me, Model, Session, WireMessage, Activity } from './types';
 
 export const CONVERSATION_HEADER = 'x-tollgate-conversation-id';
 
@@ -105,8 +105,16 @@ export interface ChatRequest {
   onImage: (url: string) => void;
   /** A file job: the last message carries real files, for the model to work on with code. */
   codeExecution?: boolean;
-  /** The model started running code. */
-  onWorking?: () => void;
+  /** Research: the model searches the web first. */
+  research?: boolean;
+  /** The last message is a request for a picture, for an image model. */
+  image?: boolean;
+  /** The model started something that takes a while: running code, searching, drawing. */
+  onWorking?: (what: Activity) => void;
+  /** The whole answer again, with its citations put in place. */
+  onReplace?: (text: string) => void;
+  /** Web pages the reply drew on, delivered once at the end. */
+  onSources?: (sources: { url: string; title: string }[]) => void;
   /** Files the model made, delivered once at the end. */
   onFiles?: (files: { name: string; type: string; data: string }[]) => void;
 }
@@ -117,17 +125,20 @@ export async function streamChat(session: Session, req: ChatRequest): Promise<vo
     method: 'POST',
     signal: req.signal,
     headers: { [CONVERSATION_HEADER]: req.conversationId },
-    body: JSON.stringify({ model: req.model, messages: req.messages, stream: true, ...(req.codeExecution ? { tollgate_code_execution: true } : {}) }),
+    body: JSON.stringify({ model: req.model, messages: req.messages, stream: true, ...(req.codeExecution ? { tollgate_code_execution: true } : {}), ...(req.research ? { tollgate_research: true } : {}), ...(req.image ? { tollgate_image: true } : {}) }),
   });
   if (!res.body) throw new ApiError(0, strings().emptyReply);
 
   for await (const event of sseEvents(res.body)) {
     if (event?.error) {
-      throw new ApiError(0, strings().modelError);
+      throw new ApiError(0, req.image && typeof event.error.message === 'string' ? `${strings().imageFailed} ${event.error.message}` : strings().modelError);
     }
     const delta = event?.choices?.[0]?.delta;
     if (typeof delta?.content === 'string' && delta.content) req.onText(delta.content);
-    if (delta?.tollgate_status === 'working') req.onWorking?.();
+    const status = delta?.tollgate_status;
+    if (status === 'working' || status === 'searching' || status === 'drawing') req.onWorking?.(status === 'working' ? 'files' : status === 'searching' ? 'search' : 'image');
+    if (typeof delta?.tollgate_text === 'string') req.onReplace?.(delta.tollgate_text);
+    if (Array.isArray(delta?.sources)) req.onSources?.(delta.sources.filter((s: any) => typeof s?.url === 'string' && /^https?:\/\//.test(s.url)).map((s: any) => ({ url: s.url, title: String(s.title || s.url) })));
     if (Array.isArray(delta?.files)) req.onFiles?.(delta.files.filter((f: any) => typeof f?.name === 'string' && typeof f?.data === 'string'));
     if (Array.isArray(delta?.images)) {
       for (const image of delta.images) if (typeof image?.image_url?.url === 'string') req.onImage(image.image_url.url);

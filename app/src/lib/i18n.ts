@@ -219,6 +219,22 @@ const en = {
   jobTooBig: 'Together these files are too large to work on (the limit is 12 MB).',
   fileGone: 'That file is no longer stored.',
   attachAgain: 'The files for that message are no longer here. They are sent once and not kept. Attach them again in a new message.',
+
+  // ---- the composer's menu: research and images ----
+  addMenu: 'Add files and tools',
+  attachHint: 'Documents, spreadsheets, images',
+  deepResearch: 'Deep research',
+  deepResearchHint: 'Searches the web and answers with sources',
+  needsClaudeModel: 'Not available with this model yet',
+  createImage: 'Create image',
+  createImageHint: 'Describe a picture and get it made',
+  imageNoAttachments: 'Remove the attachments first',
+  turnOff: (name: string) => `Turn off ${name}`,
+  imagePlaceholder: 'Describe the image you want',
+  researchPlaceholder: 'What should I research?',
+  busyWith: { files: 'Working on your files…', search: 'Searching the web…', image: 'Creating your image…' },
+  sources: 'Sources',
+  imageFailed: 'The image could not be created.',
 };
 
 export type Strings = typeof en;
@@ -429,6 +445,22 @@ const vi: Strings = {
   jobTooBig: 'Tổng dung lượng các tệp này quá lớn để xử lý (giới hạn là 12 MB).',
   fileGone: 'Tệp đó không còn được lưu.',
   attachAgain: 'Các tệp của tin nhắn đó không còn ở đây. Tệp chỉ được gửi một lần và không được giữ lại. Hãy đính kèm lại trong tin nhắn mới.',
+
+  // ---- menu của ô soạn tin: nghiên cứu và tạo ảnh ----
+  addMenu: 'Thêm tệp và công cụ',
+  attachHint: 'Tài liệu, bảng tính, hình ảnh',
+  deepResearch: 'Nghiên cứu sâu',
+  deepResearchHint: 'Tìm kiếm trên web và trả lời kèm nguồn',
+  needsClaudeModel: 'Chưa dùng được với mô hình này',
+  createImage: 'Tạo ảnh',
+  createImageHint: 'Mô tả bức ảnh bạn muốn và nhận ảnh',
+  imageNoAttachments: 'Hãy gỡ tệp đính kèm trước',
+  turnOff: (name) => `Tắt ${name}`,
+  imagePlaceholder: 'Mô tả bức ảnh bạn muốn',
+  researchPlaceholder: 'Bạn muốn tìm hiểu điều gì?',
+  busyWith: { files: 'Đang xử lý tệp của bạn…', search: 'Đang tìm kiếm trên web…', image: 'Đang tạo ảnh…' },
+  sources: 'Nguồn tham khảo',
+  imageFailed: 'Không tạo được ảnh.',
 };
 
 export const DICTIONARIES: Record<Language, Strings> = { vi, en };

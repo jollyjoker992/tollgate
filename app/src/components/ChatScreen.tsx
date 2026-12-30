@@ -3,7 +3,7 @@ import type { DocFile } from '../lib/documents';
 import { useStrings } from '../lib/i18n';
 import { rememberSidebar, sidebarOpen } from '../lib/storage';
 import { api } from '../lib/api';
-import type { OutputFile, Session } from '../lib/types';
+import type { Mode, OutputFile, Session } from '../lib/types';
 import { useChat } from '../useChat';
 import { Composer, type ComposerHandle } from './Composer';
 import { ChevronIcon, CloseIcon, CodeIcon, DownIcon, IdeaIcon, MailIcon, PlanIcon, PlusIcon, SidebarIcon } from './Icons';
@@ -113,9 +113,9 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
     setAway(false);
   }, [activeId]);
 
-  const send = (text: string, images: string[], files: DocFile[], job: File[] | null) => {
+  const send = (text: string, images: string[], files: DocFile[], job: File[] | null, mode: Mode | null) => {
     following.current = true;
-    chat.send(text, images, files, job);
+    chat.send(text, images, files, job, mode);
   };
 
   /** Saves a file the model produced to the user's device. */
@@ -247,7 +247,7 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
               <button type="button" className="ghost" onClick={chat.dismissNotice} aria-label={t.dismiss}><CloseIcon /></button>
             </div>
           )}
-          <Composer ref={composer} model={chat.model} canWorkOnFiles={chat.model.startsWith('anthropic/')} busy={busy} disabled={chat.opening} onSend={send} onStop={stop} onProblem={chat.setNotice} />
+          <Composer ref={composer} model={chat.model} canWorkOnFiles={chat.model.startsWith('anthropic/')} canResearch={/^(anthropic|openai)\//.test(chat.model)} canImage={Boolean(chat.imageModel)} busy={busy} disabled={chat.opening} onSend={send} onStop={stop} onProblem={chat.setNotice} />
         </div>
 
         {empty && (

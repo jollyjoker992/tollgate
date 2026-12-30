@@ -12,7 +12,7 @@ function base(env: Env, provider: Provider): string {
   return (override || DEFAULT_BASE[provider]).replace(/\/+$/, '');
 }
 
-export type UpstreamPath = Api | 'count_tokens';
+export type UpstreamPath = Api | 'count_tokens' | 'images' | 'responses';
 
 export function upstreamUrl(env: Env, provider: Provider, path: UpstreamPath): string {
   const root = base(env, provider);
@@ -21,7 +21,7 @@ export function upstreamUrl(env: Env, provider: Provider, path: UpstreamPath): s
     if (path === 'count_tokens') return `${root}/v1/messages/count_tokens`;
     return `${root}/v1/chat/completions`;
   }
-  return `${root}/chat/completions`;
+  return path === 'images' ? `${root}/images/generations` : path === 'responses' ? `${root}/responses` : `${root}/chat/completions`;
 }
 
 /** Client headers that are safe and useful to pass on. Credentials never are. */

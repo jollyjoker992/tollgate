@@ -898,6 +898,106 @@ try {
     assert.equal(row.complete, 0);
   });
 
+  // ---- research and image creation --------------------------------------------------
+
+  await check('research lets Claude search the web, returns the pages it cited, and charges for the searches', async () => {
+    const u = await newUser('Researcher');
+    const before = seen.length;
+    const res = await call('POST', '/v1/chat/completions', { key: u.key, headers: { [CONV]: 'conv-research' }, body: { model: 'anthropic/claude-test', stream: true, tollgate_research: true, messages: [{ role: 'user', content: 'What is the figure?' }] } });
+    assert.equal(res.status, 200);
+    const out = res.text.split('\n\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6)));
+    const deltas = out.map((c) => c.choices?.[0]?.delta).filter(Boolean);
+    assert.equal(deltas.filter((d) => d.tollgate_status === 'searching').length, 2);
+    assert.deepEqual(deltas.find((d) => d.sources).sources, [{ url: 'https://example.org/report', title: 'Annual report' }, { url: 'https://example.com/news', title: 'News item' }], 'only the cited pages, in order');
+    const request = seen.slice(before).find((c) => c.path === '/v1/messages').body;
+    assert.deepEqual(request.tools, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 15 }]);
+    assert.match(request.system, /Search the web before answering/);
+    assert.equal(seen.slice(before).filter((c) => c.path === '/v1/files').length, 0);
+    // Tokens (0.0002) plus two searches at one cent each.
+    await spent(u.key, 0.0202);
+    let saved;
+    for (let i = 0; i < 30 && !saved?.messages?.length; i++) { await sleep(100); saved = (await call('GET', '/v1/conversations/conv-research', { key: u.key })).json; }
+    const reply = saved.messages[1].message;
+    assert.equal(reply.content, 'The figure is 42, confirmed elsewhere.');
+    assert.deepEqual(reply.tollgate_steps, ['Looking for the latest figures.', 'Checking a second source.']);
+    assert.equal(reply.tollgate_sources.length, 2);
+    assert.equal((await call('POST', '/v1/chat/completions', { key: u.key, body: { model: 'anthropic/claude-test', tollgate_research: true, messages: [{ role: 'user', content: 'x' }] } })).status, 400, 'research must be streamed');
+  });
+
+  await check('research with an OpenAI model goes through the Responses API and puts citations in the answer', async () => {
+    const u = await newUser('Scholar');
+    const before = seen.length;
+    const res = await call('POST', '/v1/chat/completions', {
+      key: u.key, headers: { [CONV]: 'conv-research-openai' },
+      body: { model: 'openai/gpt-test', stream: true, stream_options: { include_usage: true }, tollgate_research: true, messages: [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello.' }, { role: 'user', content: [{ type: 'text', text: 'What is the capital?' }] }] },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.text.trimEnd().endsWith('data: [DONE]'));
+    const out = res.text.split('\n\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6)));
+    const deltas = out.map((c) => c.choices?.[0]?.delta).filter(Boolean);
+    assert.equal(deltas.filter((d) => d.tollgate_status === 'searching').length, 1, 'one search, announced once');
+    assert.equal(deltas.filter((d) => d.content).map((d) => d.content).join(''), 'Thủ đô là Hà Nội 🙂. It has 8 million people.');
+    const cited = 'Thủ đô là Hà Nội 🙂. ([example.org](https://www.example.org/capital)) It has 8 million people. ([stats.example.com](https://stats.example.com/people%282026%29))';
+    assert.equal(deltas.find((d) => d.tollgate_text).tollgate_text, cited, 'each citation is a link right after its passage');
+    assert.deepEqual(deltas.find((d) => d.sources).sources, [{ url: 'https://www.example.org/capital', title: 'Capital facts' }, { url: 'https://stats.example.com/people(2026)', title: 'Population' }]);
+    assert.deepEqual(out.at(-1).usage, { prompt_tokens: 150, completion_tokens: 20, total_tokens: 170 });
+
+    const sent = seen.slice(before).find((c) => c.path.endsWith('/responses'));
+    assert.equal(sent.headers.authorization, 'Bearer vendor-openai');
+    assert.equal(sent.body.model, 'gpt-test');
+    assert.deepEqual(sent.body.tools, [{ type: 'web_search' }]);
+    assert.equal(sent.body.store, false);
+    assert.match(sent.body.instructions, /^Be brief\.\n\n.*Search the web/s);
+    assert.deepEqual(sent.body.input, [{ role: 'user', content: [{ type: 'input_text', text: 'Hi' }] }, { role: 'assistant', content: 'Hello.' }, { role: 'user', content: [{ type: 'input_text', text: 'What is the capital?' }] }]);
+    assert.match(sent.body.safety_identifier, /^[0-9a-f]{32}$/);
+
+    let saved;
+    for (let i = 0; i < 30 && !saved?.messages?.length; i++) { await sleep(100); saved = (await call('GET', '/v1/conversations/conv-research-openai', { key: u.key })).json; }
+    assert.equal(saved.messages.at(-1).message.content, cited);
+    assert.equal(saved.messages.at(-1).message.tollgate_sources.length, 2);
+    const me = (await call('GET', '/v1/me', { key: u.key })).json;
+    assert.ok(me.spent_usd >= 0.01, 'the search is charged');
+  });
+
+  await check('image creation calls the image endpoint with the last message as the prompt, and stores the picture', async () => {
+    const u = await newUser('Painter');
+    const before = seen.length;
+    const messages = [{ role: 'user', content: 'Hello' }, { role: 'assistant', content: 'Hi.' }, { role: 'user', content: [{ type: 'text', text: 'A red kite over a lake' }] }];
+    const res = await call('POST', '/v1/chat/completions', { key: u.key, headers: { [CONV]: 'conv-image' }, body: { model: 'openai/gpt-test', stream: true, tollgate_image: true, messages } });
+    assert.equal(res.status, 200);
+    assert.ok(res.text.trimEnd().endsWith('data: [DONE]'));
+    const deltas = res.text.split('\n\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta).filter(Boolean);
+    assert.ok(deltas.some((d) => d.tollgate_status === 'drawing'), res.text.slice(0, 600));
+    assert.ok(deltas.some((d) => d.images), res.text.slice(0, 600));
+    const url = deltas.find((d) => d.images).images[0].image_url.url;
+    assert.ok(url.startsWith('data:image/png;base64,'));
+    assert.ok(Buffer.from(url.split(',')[1], 'base64').toString('latin1').startsWith('PNG:A red kite over a lake:'));
+    const sent = seen.slice(before).find((c) => c.path.endsWith('/images/generations'));
+    assert.equal(sent.body.model, 'gpt-test');
+    assert.equal(sent.body.prompt, 'A red kite over a lake');
+    assert.match(sent.body.safety_identifier, /^[0-9a-f]{32}$/);
+    assert.equal(sent.headers.authorization, 'Bearer vendor-openai');
+    let saved;
+    for (let i = 0; i < 30 && !saved?.messages?.length; i++) { await sleep(100); saved = (await call('GET', '/v1/conversations/conv-image', { key: u.key })).json; }
+    assert.equal(saved.messages.length, 4);
+    assert.match(saved.messages[3].message.images[0].image_url.url, /^tollgate-file:[0-9a-f]{64}$/, 'the picture is stored as a file');
+    const me = (await call('GET', '/v1/me', { key: u.key })).json;
+    assert.ok(me.spent_usd > 0 && me.storage_used_bytes > 5000);
+
+    // Not streamed: the same, as one JSON answer.
+    const whole = await call('POST', '/v1/chat/completions', { key: u.key, body: { model: 'openai/gpt-test', tollgate_image: true, messages: [{ role: 'user', content: 'A blue door' }] } });
+    assert.equal(whole.status, 200);
+    assert.ok(whole.json.choices[0].message.images[0].image_url.url.startsWith('data:image/png;base64,'));
+    assert.equal(whole.json.usage.completion_tokens, 2000);
+
+    // A refusal by the vendor reaches the caller; other models and empty prompts are refused here.
+    const refused = await call('POST', '/v1/chat/completions', { key: u.key, body: { model: 'openai/gpt-test', tollgate_image: true, messages: [{ role: 'user', content: 'forbidden thing' }] } });
+    assert.equal(refused.status, 400);
+    assert.match(refused.json.error.message, /safety system/);
+    assert.equal((await call('POST', '/v1/chat/completions', { key: u.key, body: { model: 'anthropic/claude-test', tollgate_image: true, messages: [{ role: 'user', content: 'x' }] } })).status, 400);
+    assert.equal((await call('POST', '/v1/chat/completions', { key: u.key, body: { model: 'openai/gpt-test', tollgate_image: true, messages: [{ role: 'user', content: '  ' }] } })).status, 400);
+  });
+
   await check('the admin page is served with a strict content security policy', async () => {
     const page = await fetch(`${base}/admin/`);
     assert.equal(page.status, 200);

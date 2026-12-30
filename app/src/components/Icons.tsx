@@ -32,3 +32,4 @@ export const MailIcon = () => <Icon size={16}><rect x="3" y="5.500" width="18" h
 export const CodeIcon = () => <Icon size={16}><path d="m8.500 8-4.500 4 4.500 4M15.500 8l4.500 4-4.500 4M13.500 5.500l-3 13" /></Icon>;
 export const PlanIcon = () => <Icon size={16}><rect x="3.500" y="5" width="17" height="15" rx="2.500" /><path d="M3.500 10h17M8 3v4M16 3v4" /></Icon>;
 export const DownloadIcon = () => <Icon size={16}><path d="M12 4v11M7 10.500l5 5 5-5M5 19.500h14" /></Icon>;
+export const GlobeIcon = () => <Icon><circle cx="12" cy="12" r="8.5" /><path d="M3.500 12h17M12 3.500c2.500 2.700 2.500 14.300 0 17M12 3.500c-2.500 2.700-2.500 14.300 0 17" /></Icon>;

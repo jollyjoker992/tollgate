@@ -11,6 +11,8 @@ export interface Reply {
    * the conversation; the message lists them under `tollgate_outputs`.
    */
   outputs?: { name: string; type: string; bytes: Uint8Array }[];
+  /** Web pages a research reply drew on. Stored as `tollgate_sources`. */
+  sources?: { url: string; title: string }[];
   /** What the model said before each run of code in a file job. Stored as `tollgate_steps`. */
   steps?: string[];
 }

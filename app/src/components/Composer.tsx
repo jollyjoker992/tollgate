@@ -3,7 +3,8 @@ import { assertAttachable, isSpreadsheet, MAX_DOCS, MAX_TOTAL_DOC_CHARS, readDoc
 import { strings, useStrings, type Strings } from '../lib/i18n';
 import { MAX_IMAGES, prepareImage } from '../lib/images';
 import { isSendKey, useSettings } from '../lib/settings';
-import { AttachIcon, CloseIcon, CodeIcon, FileIcon, SendIcon, StopIcon } from './Icons';
+import type { Mode } from '../lib/types';
+import { AttachIcon, CloseIcon, CodeIcon, FileIcon, GlobeIcon, ImageIcon, PlusIcon, SendIcon, StopIcon } from './Icons';
 
 export interface ComposerHandle {
   focus: () => void;
@@ -17,10 +18,14 @@ interface Props {
   model: string;
   /** Whether the chosen model can work on files with code (a file job). */
   canWorkOnFiles: boolean;
+  /** Whether the chosen model can research on the web. */
+  canResearch: boolean;
+  /** Whether the user has a model that makes images. */
+  canImage: boolean;
   busy: boolean;
   disabled: boolean;
   /** `job` is set when the documents go as real files to be worked on; `files` is then empty. */
-  onSend: (text: string, images: string[], files: DocFile[], job: File[] | null) => void;
+  onSend: (text: string, images: string[], files: DocFile[], job: File[] | null, mode: Mode | null) => void;
   onStop: () => void;
   onProblem: (message: string) => void;
 }
@@ -44,7 +49,7 @@ export const sizeOf = (text: string, t: Strings): string => {
 };
 export const bytesOf = (n: number): string => (n < 1024 ? `${n} B` : n < 1_048_576 ? `${(n / 1024).toFixed(n < 102_400 ? 1 : 0)} KB` : `${(n / 1_048_576).toFixed(1)} MB`);
 
-export function Composer({ ref, model, canWorkOnFiles, busy, disabled, onSend, onStop, onProblem }: Props) {
+export function Composer({ ref, model, canWorkOnFiles, canResearch, canImage, busy, disabled, onSend, onStop, onProblem }: Props) {
   const t = useStrings();
   const { sendKey } = useSettings();
   const [text, setText] = useState('');
@@ -53,6 +58,10 @@ export function Composer({ ref, model, canWorkOnFiles, busy, disabled, onSend, o
   const [reading, setReading] = useState(0);
   /** The user's own choice for "work on files"; null follows the default for what is attached. */
   const [chosen, setChosen] = useState<boolean | null>(null);
+  /** The way to send picked from the menu; it applies to the next message only. */
+  const [picked, setPicked] = useState<Mode | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   // What is attached right now, for limits checked while several files are still being read.
@@ -65,6 +74,28 @@ export function Composer({ ref, model, canWorkOnFiles, busy, disabled, onSend, o
   const stuck = mustWork && !canWorkOnFiles; // such a file is attached, but the model was changed to one that cannot
   const tooBig = work && docs.reduce((sum, d) => sum + d.file.size, 0) > MAX_JOB_BYTES;
 
+  const attached = images.length + docs.length > 0;
+  // A picked mode only holds while it is still possible: the model may have been changed since.
+  const mode: Mode | null = picked === 'research' && canResearch ? 'research' : picked === 'image' && canImage && !attached ? 'image' : null;
+
+  // The menu closes on a click elsewhere or Escape.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const away = (e: MouseEvent) => { if (!menu.current?.contains(e.target as Node)) setMenuOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenuOpen(false); };
+    document.addEventListener('mousedown', away);
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('mousedown', away);
+      document.removeEventListener('keydown', key);
+    };
+  }, [menuOpen]);
+  const pick = (next: Mode) => {
+    setPicked(next);
+    setMenuOpen(false);
+    area.current?.focus();
+  };
+
   // Grow with the text, up to a limit set in CSS.
   useEffect(() => {
     const el = area.current;
@@ -75,6 +106,7 @@ export function Composer({ ref, model, canWorkOnFiles, busy, disabled, onSend, o
 
   const addFiles = useCallback(
     async (files: Iterable<File>) => {
+      setPicked((current) => (current === 'image' ? null : current)); // a picture is made from words alone
       const problems: string[] = [];
       const t = strings(); // the language at the moment the files are added
       for (const file of files) {
@@ -122,13 +154,14 @@ export function Composer({ ref, model, canWorkOnFiles, busy, disabled, onSend, o
     addFiles,
   }), [addFiles]);
 
-  const ready = !busy && !disabled && reading === 0 && Boolean(model) && !stuck && !tooBig && (text.trim().length > 0 || images.length > 0 || docs.length > 0);
+  const ready = !busy && !disabled && reading === 0 && Boolean(model) && !stuck && !tooBig && (mode ? text.trim().length > 0 : text.trim().length > 0 || images.length > 0 || docs.length > 0);
   const submit = () => {
     if (stuck) return onProblem(t.needsClaude(docs.find((d) => d.text === null)!.name));
     if (tooBig) return onProblem(t.jobTooBig);
     if (!ready) return;
-    if (work) onSend(text.trim(), images, [], docs.map((d) => d.file));
-    else onSend(text.trim(), images, docs.map((d) => ({ name: d.name, text: d.text! })), null);
+    if (work) onSend(text.trim(), images, [], docs.map((d) => d.file), mode);
+    else onSend(text.trim(), images, docs.map((d) => ({ name: d.name, text: d.text! })), null, mode);
+    setPicked(null);
     setText('');
     setImages([]);
     setDocs([]);
@@ -161,7 +194,7 @@ export function Composer({ ref, model, canWorkOnFiles, busy, disabled, onSend, o
         ref={area}
         value={text}
         rows={1}
-        placeholder={t.messagePlaceholder}
+        placeholder={mode === 'image' ? t.imagePlaceholder : mode === 'research' ? t.researchPlaceholder : t.messagePlaceholder}
         autoFocus={!window.matchMedia('(pointer: coarse)').matches}
         aria-label={t.message}
         onChange={(e) => setText(e.target.value)}
@@ -182,7 +215,29 @@ export function Composer({ ref, model, canWorkOnFiles, busy, disabled, onSend, o
       />
       <div className="composer-bar">
         <input ref={picker} type="file" multiple hidden onChange={(e) => { void addFiles([...(e.target.files ?? [])]); e.target.value = ''; }} />
-        <button type="button" className="pill" onClick={() => picker.current?.click()} aria-label={t.attachFiles} title={t.attachFiles}><AttachIcon /><span>{t.attach}</span></button>
+        <div className="add" ref={menu}>
+          <button type="button" className="pill round" data-action="add" onClick={() => setMenuOpen((open) => !open)} aria-label={t.addMenu} title={t.addMenu} aria-haspopup="menu" aria-expanded={menuOpen}><PlusIcon /></button>
+          {menuOpen && (
+            <div className="add-menu" role="menu">
+              <button type="button" role="menuitem" data-item="attach" disabled={mode === 'image'} onClick={() => { setMenuOpen(false); picker.current?.click(); }}>
+                <AttachIcon /><span><b>{t.attachFiles}</b><small>{t.attachHint}</small></span>
+              </button>
+              <button type="button" role="menuitem" data-item="research" disabled={!canResearch} onClick={() => pick('research')}>
+                <GlobeIcon /><span><b>{t.deepResearch}</b><small>{canResearch ? t.deepResearchHint : t.needsClaudeModel}</small></span>
+              </button>
+              {canImage && (
+                <button type="button" role="menuitem" data-item="image" disabled={attached} onClick={() => pick('image')}>
+                  <ImageIcon /><span><b>{t.createImage}</b><small>{attached ? t.imageNoAttachments : t.createImageHint}</small></span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        {mode && (
+          <button type="button" className="pill toggle on" data-mode={mode} onClick={() => setPicked(null)} title={t.turnOff(mode === 'image' ? t.createImage : t.deepResearch)} aria-label={t.turnOff(mode === 'image' ? t.createImage : t.deepResearch)}>
+            {mode === 'image' ? <ImageIcon /> : <GlobeIcon />}<span>{mode === 'image' ? t.createImage : t.deepResearch}</span><CloseIcon />
+          </button>
+        )}
         {docs.length > 0 && canWorkOnFiles && (
           <button type="button" className={`pill toggle${work ? ' on' : ''}`} data-action="work-on-files" aria-pressed={work} disabled={mustWork} title={t.workOnFilesHint} onClick={() => setChosen(!work)}>
             <CodeIcon /><span>{t.workOnFiles}</span>

@@ -230,16 +230,11 @@ export class ChatStream {
         // Claude started running code: let the client show that work is under way.
         if (!this.manual) return '';
         if (e.content_block?.type === 'server_tool_use') {
-          // The model starts running code. What it has said so far was a step
+          // The model starts running code or a search. What it has said so far was a step
           // on the way, not the answer: the client is told to set it apart.
           if (this.text.trim()) this.steps.push(this.text.trim());
           this.text = '';
-          return this.chunk({ tollgate_status: 'working' }, null);
-        }
-        if (e.content_block?.type === 'text' && this.text && !this.text.endsWith('\n')) {
-          // Two pieces of text in a row are separate paragraphs.
-          this.text += '\n\n';
-          return this.chunk({ content: '\n\n' }, null);
+          return this.chunk({ tollgate_status: e.content_block.name === 'web_search' ? 'searching' : 'working' }, null);
         }
         return '';
       case 'content_block_delta':

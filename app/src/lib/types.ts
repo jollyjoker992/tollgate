@@ -24,8 +24,12 @@ export interface ChatMessage {
   outputs?: OutputFile[];
   /** What the model said before each run of code: steps on the way, shown apart from the answer. */
   steps?: string[];
-  /** The model is running code on the files right now. */
-  working?: boolean;
+  /** What the model is busy with right now, while nothing is being written. */
+  working?: Activity;
+  /** Web pages a researched reply drew on. */
+  sources?: { url: string; title: string }[];
+  /** How a user message was sent: as research, or as a request for an image. Not set for plain chat. */
+  mode?: Mode;
   state: 'done' | 'streaming' | 'stopped' | 'error';
   error?: string;
   model?: string | null;
@@ -36,6 +40,10 @@ export interface ChatMessage {
    */
   wire: WireMessage;
 }
+
+/** A special way to send a message, chosen from the composer's menu. */
+export type Mode = 'research' | 'image';
+export type Activity = 'files' | 'search' | 'image';
 
 /** A file the model produced. Just made, it carries its bytes; loaded from history, the id it is stored under. */
 export interface OutputFile {
