@@ -1,0 +1,6 @@
+# Copy to .dev.vars for `wrangler dev`. Never commit the real file.
+ADMIN_TOKEN=change-me
+ANTHROPIC_API_KEY=
+OPENAI_API_KEY=
+GOOGLE_API_KEY=
+# CF_AIG_TOKEN=

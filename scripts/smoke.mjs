@@ -1,0 +1,646 @@
+// End-to-end check: runs the real Worker locally (wrangler dev, with its D1
+// database and Durable Object) against a fake vendor, then exercises the
+// admin API, both proxy endpoints, metering and every limit.
+//
+//   npm run smoke
+import { spawn, execFileSync } from 'node:child_process';
+import { rmSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { randomBytes, createHash } from 'node:crypto';
+import { startFakeUpstream, DRAWING } from './fake-upstream.mjs';
+
+const GATEWAY_PORT = 8797;
+const UPSTREAM_PORT = 8799;
+const STATE = '.wrangler/smoke';
+const ADMIN = 'smoke-admin-token';
+const MAX_BODY = 20000;
+const base = `http://127.0.0.1:${GATEWAY_PORT}`;
+const fake = `http://127.0.0.1:${UPSTREAM_PORT}`;
+
+rmSync(STATE, { recursive: true, force: true });
+execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tollgate', '--local', '--persist-to', STATE], {
+  stdio: 'ignore',
+  env: { ...process.env, CI: '1' },
+});
+
+const { server: upstream, seen } = await startFakeUpstream(UPSTREAM_PORT);
+const vars = {
+  ADMIN_TOKEN: ADMIN,
+  ANTHROPIC_API_KEY: 'vendor-anthropic',
+  OPENAI_API_KEY: 'vendor-openai',
+  ANTHROPIC_BASE_URL: fake,
+  OPENAI_BASE_URL: fake,
+  MAX_BODY_BYTES: String(MAX_BODY),
+};
+const wrangler = spawn(
+  'npx',
+  ['wrangler', 'dev', '--port', String(GATEWAY_PORT), '--persist-to', STATE, '--show-interactive-dev-session=false',
+    ...Object.entries(vars).flatMap(([k, v]) => ['--var', `${k}:${v}`])],
+  { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: '1' } },
+);
+let log = '';
+wrangler.stdout.on('data', (d) => (log += d));
+wrangler.stderr.on('data', (d) => (log += d));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const call = async (method, path, { key, admin, body, headers } = {}) => {
+  const res = await fetch(base + path, {
+    method,
+    headers: {
+      ...(body ? { 'content-type': 'application/json' } : {}),
+      ...(admin ? { authorization: `Bearer ${ADMIN}` } : {}),
+      ...(key ? { 'x-api-key': key } : {}),
+      ...headers,
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  return { status: res.status, json, text, headers: res.headers };
+};
+
+let passed = 0;
+const check = async (name, fn) => {
+  await fn();
+  passed++;
+  console.log(`  ok  ${name}`);
+};
+/** Usage is settled after the response is sent, so wait for it to land. */
+const spent = async (key, expected) => {
+  for (let i = 0; i < 50; i++) {
+    const me = (await call('GET', '/v1/me', { key })).json;
+    if (Math.abs(me.spent_usd - expected) < 1e-9) return me;
+    await sleep(100);
+  }
+  assert.fail(`spend never reached ${expected}: ${JSON.stringify((await call('GET', '/v1/me', { key })).json)}`);
+};
+
+try {
+  for (let i = 0; ; i++) {
+    try { if ((await fetch(base + '/')).ok) break; } catch {}
+    if (i > 150) throw new Error('wrangler dev did not start');
+    await sleep(200);
+  }
+
+  const msg = (over = {}) => ({ model: 'claude-test', max_tokens: 1000, messages: [{ role: 'user', content: 'hi' }], ...over });
+  let userId, key;
+
+  await check('admin API requires the admin token', async () => {
+    assert.equal((await call('GET', '/admin/users')).status, 401);
+    assert.equal((await call('GET', '/admin/users', { headers: { authorization: 'Bearer wrong' } })).status, 401);
+  });
+
+  await check('admin creates models, a user and a key', async () => {
+    // $1 / $2 per million tokens: one fake call (100 in, 50 out) costs $0.0002.
+    const price = { input_price: 1, output_price: 2, max_output_tokens: 4000 };
+    assert.equal((await call('PUT', '/admin/models/anthropic/claude-test', { admin: true, body: price })).status, 200);
+    assert.equal((await call('PUT', '/admin/models/openai/gpt-test', { admin: true, body: price })).status, 200);
+    assert.equal((await call('PUT', '/admin/models/anthropic/claude-secret', { admin: true, body: price })).status, 200);
+    assert.equal((await call('PUT', '/admin/models/anthropic/boom', { admin: true, body: price })).status, 200);
+    assert.equal((await call('PUT', '/admin/models/nope/x', { admin: true, body: price })).status, 400);
+
+    const user = await call('POST', '/admin/users', {
+      admin: true,
+      body: { name: 'Smoke', monthly_budget_usd: 0.001, rpm: 0, allowed_models: ['anthropic/claude-test', 'openai/gpt-test', 'anthropic/boom'] },
+    });
+    assert.equal(user.status, 201);
+    userId = user.json.id;
+    const issued = await call('POST', `/admin/users/${userId}/keys`, { admin: true, body: { name: 'laptop' } });
+    assert.equal(issued.status, 201);
+    key = issued.json.key;
+    assert.match(key, /^tg_/);
+  });
+
+  await check('requests without a valid key are refused in each API\'s error shape', async () => {
+    const a = await call('POST', '/v1/messages', { body: msg() });
+    assert.equal(a.status, 401);
+    assert.equal(a.json.error.type, 'authentication_error');
+    assert.equal(a.json.type, 'error');
+    const o = await call('POST', '/v1/chat/completions', { key: 'tg_wrong', body: msg() });
+    assert.equal(o.status, 401);
+    assert.equal(o.json.error.code, 'authentication_error');
+  });
+
+  await check('/v1/models lists only what the key may use', async () => {
+    const ids = (await call('GET', '/v1/models', { key })).json.data.map((m) => m.id);
+    assert.deepEqual(ids, ['anthropic/boom', 'anthropic/claude-test', 'openai/gpt-test']);
+  });
+
+  await check('a model outside the allowlist is refused; an unknown one is not found', async () => {
+    assert.equal((await call('POST', '/v1/messages', { key, body: msg({ model: 'claude-secret' }) })).status, 403);
+    assert.equal((await call('POST', '/v1/messages', { key, body: msg({ model: 'claude-nope' }) })).status, 404);
+    assert.equal((await call('POST', '/v1/messages', { key, body: msg({ model: 'openai/gpt-test' }) })).status, 400);
+    assert.equal(seen.length, 0, 'refused requests must not reach the vendor');
+  });
+
+  await check('/v1/messages proxies, swaps in the vendor key, and meters', async () => {
+    const res = await call('POST', '/v1/messages', { key, body: msg(), headers: { 'anthropic-beta': 'some-beta' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.content[0].text, 'hello');
+    assert.ok(res.headers.get('x-tollgate-request-id'));
+    const sent = seen.at(-1);
+    assert.equal(sent.path, '/v1/messages');
+    assert.equal(sent.headers['x-api-key'], 'vendor-anthropic');
+    assert.equal(sent.headers['anthropic-beta'], 'some-beta');
+    assert.equal(sent.headers['anthropic-version'], '2023-06-01');
+    assert.equal(sent.body.model, 'claude-test');
+    await spent(key, 0.0002);
+  });
+
+  await check('max_tokens above the cap is clamped', async () => {
+    await call('POST', '/v1/messages', { key, body: msg({ max_tokens: 999999 }) });
+    assert.equal(seen.at(-1).body.max_tokens, 4000);
+    await spent(key, 0.0004);
+  });
+
+  await check('streamed /v1/messages passes through intact and is metered', async () => {
+    const res = await call('POST', '/v1/messages', { key, body: msg({ stream: true }) });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/event-stream/);
+    assert.match(res.text, /"type":"message_stop"/);
+    await spent(key, 0.0006);
+  });
+
+  await check('/v1/chat/completions routes by provider prefix and meters a stream', async () => {
+    const res = await call('POST', '/v1/chat/completions', {
+      key,
+      headers: { authorization: `Bearer ${key}`, 'x-api-key': '' },
+      body: { model: 'openai/gpt-test', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(res.status, 200);
+    assert.match(res.text, /\[DONE\]/);
+    const sent = seen.at(-1);
+    assert.equal(sent.path, '/chat/completions');
+    assert.equal(sent.headers.authorization, 'Bearer vendor-openai');
+    assert.equal(sent.body.model, 'gpt-test');
+    assert.equal(sent.body.stream_options.include_usage, true);
+    assert.equal(sent.body.max_completion_tokens, 4000);
+    await spent(key, 0.0008);
+  });
+
+  await check('a vendor error is passed through and costs nothing', async () => {
+    const res = await call('POST', '/v1/messages', { key, body: msg({ model: 'boom' }) });
+    assert.equal(res.status, 500);
+    assert.equal(res.json.error.message, 'boom');
+    await sleep(300);
+    await spent(key, 0.0008);
+  });
+
+  await check('count_tokens is proxied and free', async () => {
+    const res = await call('POST', '/v1/messages/count_tokens', { key, body: msg() });
+    assert.equal(res.json.input_tokens, 100);
+    await spent(key, 0.0008);
+  });
+
+  await check('the budget stops requests once it is spent', async () => {
+    assert.equal((await call('POST', '/v1/messages', { key, body: msg() })).status, 200);
+    await spent(key, 0.001);
+    const before = seen.length;
+    const res = await call('POST', '/v1/messages', { key, body: msg() });
+    assert.equal(res.status, 402);
+    assert.equal(res.json.error.type, 'billing_error');
+    assert.equal(seen.length, before, 'an over-budget request must not reach the vendor');
+  });
+
+  await check('usage is recorded per request and summarised', async () => {
+    const rows = (await call('GET', `/admin/usage?user_id=${userId}`, { admin: true })).json.usage;
+    assert.equal(rows.length, 6);
+    assert.equal(rows.filter((r) => r.status === 200).length, 5);
+    assert.ok(rows.every((r) => r.complete === 1));
+    const summary = (await call('GET', '/admin/usage/summary', { admin: true })).json.rows;
+    const total = summary.reduce((sum, r) => sum + r.cost_usd, 0);
+    assert.ok(Math.abs(total - 0.001) < 1e-9);
+    const detail = (await call('GET', `/admin/users/${userId}`, { admin: true })).json;
+    assert.equal(detail.usage.spent_usd, 0.001);
+    assert.equal(detail.usage.reserved_usd, 0);
+  });
+
+  await check('raising the budget lets requests through again', async () => {
+    await call('PATCH', `/admin/users/${userId}`, { admin: true, body: { monthly_budget_usd: 1 } });
+    assert.equal((await call('POST', '/v1/messages', { key, body: msg() })).status, 200);
+  });
+
+  await check('an oversized body is refused before reaching the vendor', async () => {
+    const before = seen.length;
+    const res = await call('POST', '/v1/messages', { key, body: msg({ system: 'x'.repeat(MAX_BODY) }) });
+    assert.equal(res.status, 413);
+    assert.equal(res.json.error.type, 'request_too_large');
+    assert.equal(seen.length, before);
+  });
+
+  await check('requests per minute are limited, with a retry-after', async () => {
+    const u = (await call('POST', '/admin/users', {
+      admin: true, body: { name: 'Fast', monthly_budget_usd: 1, rpm: 2, allowed_models: ['*'] },
+    })).json;
+    const k = (await call('POST', `/admin/users/${u.id}/keys`, { admin: true })).json.key;
+    assert.equal((await call('POST', '/v1/messages', { key: k, body: msg() })).status, 200);
+    assert.equal((await call('POST', '/v1/messages', { key: k, body: msg() })).status, 200);
+    const limited = await call('POST', '/v1/messages', { key: k, body: msg() });
+    assert.equal(limited.status, 429);
+    assert.equal(limited.json.error.type, 'rate_limit_error');
+    assert.ok(Number(limited.headers.get('retry-after')) > 0);
+  });
+
+  await check('parallel requests cannot overspend a nearly-empty budget', async () => {
+    const other = (await call('POST', '/admin/users', {
+      admin: true, body: { name: 'Parallel', monthly_budget_usd: 0.0002, rpm: 0, allowed_models: ['*'] },
+    })).json;
+    const k = (await call('POST', `/admin/users/${other.id}/keys`, { admin: true })).json.key;
+    const results = await Promise.all(Array.from({ length: 8 }, () => call('POST', '/v1/messages', { key: k, body: msg() })));
+    const okCount = results.filter((r) => r.status === 200).length;
+    assert.equal(okCount, 1, `exactly one of 8 parallel requests fits the budget, got ${okCount}`);
+    assert.ok(results.every((r) => [200, 429, 402].includes(r.status)));
+    await spent(k, 0.0002);
+  });
+
+  await check('a revoked key and a disabled user stop working', async () => {
+    const keys = (await call('GET', `/admin/users/${userId}/keys`, { admin: true })).json.keys;
+    assert.equal(keys[0].key_prefix, key.slice(0, 10));
+    const second = (await call('POST', `/admin/users/${userId}/keys`, { admin: true })).json;
+    assert.equal((await call('DELETE', `/admin/keys/${keys[0].id}`, { admin: true })).status, 200);
+    assert.equal((await call('GET', '/v1/me', { key })).status, 401);
+    assert.equal((await call('GET', '/v1/me', { key: second.key })).status, 200);
+    await call('PATCH', `/admin/users/${userId}`, { admin: true, body: { status: 'disabled' } });
+    assert.equal((await call('GET', '/v1/me', { key: second.key })).status, 401);
+  });
+
+  // ---- conversation history ---------------------------------------------------
+
+  const CONV = 'x-tollgate-conversation-id';
+  const newUser = async (name) => {
+    const u = (await call('POST', '/admin/users', {
+      admin: true, body: { name, monthly_budget_usd: 1, rpm: 0, allowed_models: ['*'] },
+    })).json;
+    return { id: u.id, key: (await call('POST', `/admin/users/${u.id}/keys`, { admin: true })).json.key };
+  };
+  const writer = await newUser('Writer');
+  const wkey = writer.key;
+  /** Storage happens after the response is sent, so wait for the expected message count. */
+  const conversation = async (id, count, k = wkey) => {
+    for (let i = 0; i < 50; i++) {
+      const res = await call('GET', `/v1/conversations/${id}`, { key: k });
+      if (res.status === 200 && res.json.message_count === count && res.json.messages.length === count) return res.json;
+      await sleep(100);
+    }
+    assert.fail(`conversation ${id} never reached ${count} messages: ${(await call('GET', `/v1/conversations/${id}`, { key: k })).text}`);
+  };
+  const user = (content) => ({ role: 'user', content });
+  const turn = (id, messages, over = {}) =>
+    call('POST', '/v1/messages', { key: wkey, headers: { [CONV]: id }, body: msg({ messages, system: 'Be brief.', ...over }) });
+
+  await check('a request without the conversation header stores nothing', async () => {
+    assert.equal((await call('POST', '/v1/messages', { key: wkey, body: msg() })).status, 200);
+    await spent(wkey, 0.0002);
+    assert.deepEqual((await call('GET', '/v1/conversations', { key: wkey })).json.conversations, []);
+  });
+
+  await check('a turn is stored with the vendor\'s own reply and metadata', async () => {
+    const res = await turn('conv-alpha-1', [user('What is a tollgate?')]);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get(CONV), 'conv-alpha-1');
+    const c = await conversation('conv-alpha-1', 2);
+    assert.equal(c.title, 'What is a tollgate?');
+    assert.equal(c.api, 'messages');
+    assert.equal(c.model, 'anthropic/claude-test');
+    assert.equal(c.system, 'Be brief.');
+    assert.deepEqual(c.usage, { input_tokens: 100, output_tokens: 50, cost_usd: 0.0002 });
+    assert.deepEqual(c.messages[0].message, user('What is a tollgate?'));
+    assert.equal(c.messages[0].vendor_id, undefined);
+    const reply = c.messages[1];
+    assert.deepEqual(reply.message, { role: 'assistant', content: [{ type: 'text', text: 'hello' }] });
+    assert.equal(reply.vendor_id, 'msg_fake');
+    assert.equal(reply.model, 'claude-test-0001');
+    assert.equal(reply.stop_reason, 'end_turn');
+    assert.equal(reply.complete, true);
+    assert.equal(reply.request_id, res.headers.get('x-tollgate-request-id'));
+    assert.deepEqual(reply.usage, { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.0002 });
+  });
+
+  await check('the next turn appends, and keeps the earlier reply\'s metadata', async () => {
+    // The client sends the reply back reshaped (a plain string); ours must survive.
+    await turn('conv-alpha-1', [user('What is a tollgate?'), { role: 'assistant', content: 'hello' }, user('And a turnpike?')]);
+    const c = await conversation('conv-alpha-1', 4);
+    assert.deepEqual(c.messages.map((m) => m.role), ['user', 'assistant', 'user', 'assistant']);
+    assert.equal(c.messages[1].vendor_id, 'msg_fake');
+    assert.deepEqual(c.messages[1].message.content, [{ type: 'text', text: 'hello' }]);
+    assert.deepEqual(c.messages[2].message, user('And a turnpike?'));
+    assert.equal(c.usage.cost_usd, 0.0004);
+    assert.equal(c.title, 'What is a tollgate?');
+  });
+
+  await check('regenerating a reply replaces the tail instead of duplicating it', async () => {
+    await turn('conv-alpha-1', [user('What is a tollgate?'), { role: 'assistant', content: 'hello' }, user('And a turnpike?')]);
+    const c = await conversation('conv-alpha-1', 4);
+    assert.equal(c.usage.cost_usd, 0.0006, 'every turn is still counted in the totals');
+  });
+
+  await check('editing an earlier message rewrites the conversation from that point', async () => {
+    await turn('conv-alpha-1', [user('What is a toll road?')]);
+    const c = await conversation('conv-alpha-1', 2);
+    assert.deepEqual(c.messages[0].message, user('What is a toll road?'));
+  });
+
+  await check('a streamed reply is rebuilt as the full message, tool calls included', async () => {
+    const res = await turn('conv-stream-1', [user('stream it')], { stream: true });
+    assert.match(res.text, /message_stop/);
+    const reply = (await conversation('conv-stream-1', 2)).messages[1];
+    assert.deepEqual(reply.message, {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'hello' }, { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 'x' } }],
+    });
+    assert.equal(reply.vendor_id, 'msg_fake_stream');
+    assert.equal(reply.stop_reason, 'end_turn');
+    assert.equal(reply.usage.output_tokens, 50);
+  });
+
+  await check('chat completions conversations are stored too, streamed or not', async () => {
+    const chat = (id, stream) => call('POST', '/v1/chat/completions', {
+      key: wkey, headers: { [CONV]: id },
+      body: { model: 'openai/gpt-test', stream, messages: [{ role: 'system', content: 'Be brief.' }, user('hi there')] },
+    });
+    assert.equal((await chat('conv-chat-plain', false)).status, 200);
+    assert.equal((await chat('conv-chat-stream', true)).status, 200);
+    const plain = await conversation('conv-chat-plain', 3);
+    assert.equal(plain.api, 'chat');
+    assert.equal(plain.title, 'hi there');
+    assert.deepEqual(plain.messages[2].message, { role: 'assistant', content: 'hello' });
+    assert.equal(plain.messages[2].vendor_id, 'chatcmpl-fake');
+    assert.equal(plain.messages[2].stop_reason, 'stop');
+    const streamed = (await conversation('conv-chat-stream', 3)).messages[2];
+    assert.deepEqual(streamed.message, { role: 'assistant', content: 'hello' });
+    assert.equal(streamed.vendor_id, 'chatcmpl-fake-stream');
+    assert.equal(streamed.model, 'gpt-test-0001');
+    assert.equal(streamed.stop_reason, 'stop');
+  });
+
+  await check('a conversation cannot switch API format, and bad ids are refused', async () => {
+    const before = seen.length;
+    const res = await call('POST', '/v1/chat/completions', {
+      key: wkey, headers: { [CONV]: 'conv-alpha-1' }, body: { model: 'openai/gpt-test', messages: [user('hi')] },
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.json.error.message, /started on \/v1\/messages/);
+    assert.equal((await turn('short', [user('hi')])).status, 400);
+    assert.equal((await turn('has spaces in it', [user('hi')])).status, 400);
+    assert.equal(seen.length, before);
+  });
+
+  await check('a failed request stores nothing', async () => {
+    assert.equal((await turn('conv-failed-1', [user('hi')], { model: 'boom' })).status, 500);
+    await sleep(400);
+    assert.equal((await call('GET', '/v1/conversations/conv-failed-1', { key: wkey })).status, 404);
+  });
+
+  await check('the list is newest first, pages, and can be retitled', async () => {
+    const list = (await call('GET', '/v1/conversations', { key: wkey })).json;
+    assert.deepEqual(list.conversations.map((c) => c.id).sort(), ['conv-alpha-1', 'conv-chat-plain', 'conv-chat-stream', 'conv-stream-1']);
+    assert.ok(list.conversations.every((c, i, all) => i === 0 || all[i - 1].updated_at >= c.updated_at));
+    assert.equal(list.conversations[0].messages, undefined, 'the list carries metadata only');
+    const page = (await call('GET', '/v1/conversations?limit=1', { key: wkey })).json;
+    assert.equal(page.conversations.length, 1);
+    assert.equal(page.next_before, page.conversations[0].updated_at);
+    const rest = (await call('GET', `/v1/conversations?before=${page.next_before}`, { key: wkey })).json;
+    assert.ok(!rest.conversations.some((c) => c.id === page.conversations[0].id));
+    assert.equal((await call('PATCH', '/v1/conversations/conv-alpha-1', { key: wkey, body: { title: 'Toll roads' } })).status, 200);
+    assert.equal((await conversation('conv-alpha-1', 2)).title, 'Toll roads');
+    const tail = (await call('GET', '/v1/conversations/conv-alpha-1?after=0', { key: wkey })).json;
+    assert.deepEqual(tail.messages.map((m) => m.seq), [1]);
+  });
+
+  await check('one user cannot read, reuse or delete another user\'s conversation', async () => {
+    const other = await newUser('Reader');
+    assert.equal((await call('GET', '/v1/conversations/conv-alpha-1', { key: other.key })).status, 404);
+    assert.equal((await call('DELETE', '/v1/conversations/conv-alpha-1', { key: other.key })).status, 404);
+    assert.deepEqual((await call('GET', '/v1/conversations', { key: other.key })).json.conversations, []);
+    // The same id under another user is a separate conversation.
+    await call('POST', '/v1/messages', { key: other.key, headers: { [CONV]: 'conv-alpha-1' }, body: msg({ messages: [user('mine')] }) });
+    assert.equal((await conversation('conv-alpha-1', 2, other.key)).title, 'mine');
+    assert.equal((await conversation('conv-alpha-1', 2)).title, 'Toll roads');
+  });
+
+  await check('deleting a conversation, or its user, removes the stored messages', async () => {
+    assert.equal((await call('DELETE', '/v1/conversations/conv-stream-1', { key: wkey })).status, 200);
+    assert.equal((await call('GET', '/v1/conversations/conv-stream-1', { key: wkey })).status, 404);
+    assert.equal((await call('DELETE', `/admin/users/${writer.id}`, { admin: true })).status, 200);
+    assert.equal((await call('GET', '/v1/conversations', { key: wkey })).status, 401);
+    const left = execFileSync('npx', ['wrangler', 'd1', 'execute', 'tollgate', '--local', '--persist-to', STATE, '--json',
+      '--command', `SELECT (SELECT COUNT(*) FROM messages WHERE user_id = '${writer.id}') + (SELECT COUNT(*) FROM conversations WHERE user_id = '${writer.id}') AS n`],
+      { env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+    assert.equal(JSON.parse(left)[0].results[0].n, 0);
+  });
+
+  // ---- files inside conversations ---------------------------------------------
+
+  const IMAGE = randomBytes(6000);
+  const imageId = createHash('sha256').update(IMAGE).digest('hex');
+  const drawingId = createHash('sha256').update(DRAWING).digest('hex');
+  const b64 = IMAGE.toString('base64');
+  const imageMsg = { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64 } }, { type: 'text', text: 'What is this?' }] };
+  const artist = await newUser('Artist');
+  const akey = artist.key;
+  const send = (id, messages, k = akey) => call('POST', '/v1/messages', { key: k, headers: { [CONV]: id }, body: msg({ messages }) });
+  const stored = async (expected, k = akey) => {
+    for (let i = 0; i < 50; i++) {
+      if ((await call('GET', '/v1/me', { key: k })).json.storage_used_bytes === expected) return;
+      await sleep(100);
+    }
+    assert.fail(`storage never reached ${expected}: ${(await call('GET', '/v1/me', { key: k })).text}`);
+  };
+  const file = async (id, k = akey) => {
+    const res = await fetch(`${base}/v1/files/${id}`, { headers: { 'x-api-key': k } });
+    return { status: res.status, type: res.headers.get('content-type'), bytes: Buffer.from(await res.arrayBuffer()) };
+  };
+
+  await check('an image sent in a message is stored as a file, and the vendor still gets it whole', async () => {
+    assert.equal((await send('conv-files-1', [imageMsg])).status, 200);
+    assert.deepEqual(seen.at(-1).body.messages[0], imageMsg);
+    const c = await conversation('conv-files-1', 2, akey);
+    assert.deepEqual(c.messages[0].message.content[0].source, { type: 'tollgate_file', file_id: imageId, media_type: 'image/png', bytes: 6000 });
+    assert.deepEqual(c.messages[0].files, [{ id: imageId, media_type: 'image/png', bytes: 6000 }]);
+    assert.equal(c.messages[0].truncated, false);
+    assert.equal(c.messages[1].files, undefined);
+    assert.equal(c.title, 'What is this?');
+    await stored(6000);
+    const f = await file(imageId);
+    assert.equal(f.status, 200);
+    assert.equal(f.type, 'image/png');
+    assert.ok(f.bytes.equals(IMAGE));
+  });
+
+  await check('reading with files=inline returns the message exactly as it was sent', async () => {
+    const c = (await call('GET', '/v1/conversations/conv-files-1?files=inline', { key: akey })).json;
+    assert.deepEqual(c.messages[0].message, imageMsg);
+  });
+
+  await check('the same file sent again, in any conversation, is stored once', async () => {
+    await send('conv-files-1', [imageMsg, { role: 'assistant', content: 'hello' }, user('More?')]);
+    await conversation('conv-files-1', 4, akey);
+    await send('conv-files-2', [imageMsg]);
+    await conversation('conv-files-2', 2, akey);
+    await stored(6000);
+  });
+
+  await check('data-URL files and model-generated images are stored, streamed or not', async () => {
+    const dataUrlMsg = { role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${b64}` } }] };
+    const draw = (id, stream) => call('POST', '/v1/chat/completions', {
+      key: akey, headers: { [CONV]: id }, body: { model: 'openai/gpt-test', stream, messages: [dataUrlMsg, user('draw')] },
+    });
+    assert.equal((await draw('conv-draw-plain', false)).status, 200);
+    assert.equal((await draw('conv-draw-stream', true)).status, 200);
+    for (const id of ['conv-draw-plain', 'conv-draw-stream']) {
+      const c = await conversation(id, 3, akey);
+      assert.equal(c.messages[0].message.content[0].image_url.url, `tollgate-file:${imageId}`);
+      assert.deepEqual(c.messages[2].message.images, [{ type: 'image_url', image_url: { url: `tollgate-file:${drawingId}` } }]);
+      assert.deepEqual(c.messages[2].files, [{ id: drawingId, media_type: 'image/png', bytes: 6000 }]);
+      const whole = (await call('GET', `/v1/conversations/${id}?files=inline`, { key: akey })).json;
+      assert.deepEqual(whole.messages[0].message, dataUrlMsg);
+      assert.equal(whole.messages[2].message.images[0].image_url.url, `data:image/png;base64,${DRAWING.toString('base64')}`);
+    }
+    await stored(12000);
+    assert.ok((await file(drawingId)).bytes.equals(DRAWING));
+  });
+
+  await check('a file belongs to its user: nobody else can fetch it', async () => {
+    const other = await newUser('Snoop');
+    assert.equal((await file(imageId, other.key)).status, 404);
+    assert.equal((await file('not-a-file-id')).status, 404);
+    assert.equal((await fetch(`${base}/v1/files/${imageId}`)).status, 401);
+  });
+
+  await check('a file is deleted once no message uses it, and not before', async () => {
+    const del = (id) => call('DELETE', `/v1/conversations/${id}`, { key: akey });
+    await del('conv-draw-plain');
+    await stored(12000);
+    await del('conv-draw-stream');
+    await stored(6000);
+    assert.equal((await file(drawingId)).status, 404);
+    await del('conv-files-2');
+    assert.equal((await file(imageId)).status, 200, 'still used by conv-files-1');
+    // Editing the conversation so the image is gone removes the file too.
+    await send('conv-files-1', [user('No image this time')]);
+    await conversation('conv-files-1', 2, akey);
+    await stored(0);
+    assert.equal((await file(imageId)).status, 404);
+  });
+
+  await check('a file bigger than the whole storage limit is not kept; the request still works', async () => {
+    const tight = await newUser('Tight');
+    assert.equal((await call('PATCH', `/admin/users/${tight.id}`, { admin: true, body: { storage_limit_mb: 1 / 1024 } })).json.storage_limit_mb, 1 / 1024); // 1024 bytes
+    assert.equal((await send('conv-tight-1', [imageMsg], tight.key)).status, 200);
+    const c = await conversation('conv-tight-1', 2, tight.key);
+    assert.equal(c.messages[0].truncated, true);
+    assert.equal(c.messages[0].message.content[0].source.file_id, `unstored-${imageId}`);
+    assert.equal(c.messages[0].files, undefined);
+    assert.deepEqual(c.messages[0].message.content[1], { type: 'text', text: 'What is this?' });
+    await stored(0, tight.key);
+  });
+
+  await check('when storage is full the oldest files are deleted to make room for new ones', async () => {
+    // Room for two 6000-byte files, not three.
+    const u = await newUser('Rolling');
+    await call('PATCH', `/admin/users/${u.id}`, { admin: true, body: { storage_limit_mb: 13000 / 1048576 } });
+    const picture = () => {
+      const data = randomBytes(6000);
+      return {
+        id: createHash('sha256').update(data).digest('hex'),
+        block: { type: 'image', source: { type: 'base64', media_type: 'image/png', data: data.toString('base64') } },
+      };
+    };
+    const [p1, p2, p3, p4, p5] = Array.from({ length: 5 }, picture);
+    const post = async (conv, pictures, count = 2) => {
+      assert.equal((await send(conv, [{ role: 'user', content: [...pictures.map((p) => p.block), { type: 'text', text: 'look' }] }], u.key)).status, 200);
+      return conversation(conv, count, u.key);
+    };
+    const has = async (p) => (await file(p.id, u.key)).status === 200;
+
+    await post('conv-roll-1', [p1]);
+    await post('conv-roll-2', [p2]);
+    await stored(12000, u.key);
+
+    // A third file: the oldest (p1) goes, p2 stays.
+    const third = await post('conv-roll-3', [p3]);
+    assert.deepEqual(third.messages[0].files, [{ id: p3.id, media_type: 'image/png', bytes: 6000 }]);
+    assert.equal(third.messages[0].truncated, false);
+    await stored(12000, u.key);
+    assert.deepEqual([await has(p1), await has(p2), await has(p3)], [false, true, true]);
+
+    // The conversation that lost its file says so: flagged, and the file is no longer listed.
+    const first = await conversation('conv-roll-1', 2, u.key);
+    assert.equal(first.messages[0].truncated, true);
+    assert.equal(first.messages[0].files, undefined);
+    assert.equal(first.messages[0].message.content[0].source.file_id, p1.id);
+    assert.equal((await conversation('conv-roll-2', 2, u.key)).messages[0].truncated, false);
+
+    // Two new files in one message: both older files go, and neither new one pushes the other out.
+    const both = await post('conv-roll-4', [p4, p5]);
+    assert.deepEqual(both.messages[0].files.map((f) => f.id).sort(), [p4.id, p5.id].sort());
+    assert.equal(both.messages[0].truncated, false);
+    await stored(12000, u.key);
+    assert.deepEqual([await has(p2), await has(p3), await has(p4), await has(p5)], [false, false, true, true]);
+
+    // A file already stored is reused, never evicted to make room for its own turn's new file.
+    const reuse = await post('conv-roll-5', [p5, p1]);
+    assert.deepEqual(reuse.messages[0].files.map((f) => f.id).sort(), [p5.id, p1.id].sort());
+    assert.deepEqual([await has(p4), await has(p5), await has(p1)], [false, true, true]);
+    await stored(12000, u.key);
+  });
+
+  await check('deleting a user removes their files', async () => {
+    await send('conv-files-3', [imageMsg]);
+    await conversation('conv-files-3', 2, akey);
+    await stored(6000);
+    const detail = (await call('GET', `/admin/users/${artist.id}`, { admin: true })).json;
+    assert.equal(detail.storage_used_bytes, 6000);
+    assert.equal(detail.storage_limit_mb, 1024);
+    assert.equal((await call('DELETE', `/admin/users/${artist.id}`, { admin: true })).status, 200);
+    const left = execFileSync('npx', ['wrangler', 'd1', 'execute', 'tollgate', '--local', '--persist-to', STATE, '--json',
+      '--command', `SELECT (SELECT COUNT(*) FROM files WHERE user_id = '${artist.id}') + (SELECT COUNT(*) FROM message_files WHERE user_id = '${artist.id}') AS n`],
+      { env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+    assert.equal(JSON.parse(left)[0].results[0].n, 0);
+    // The bytes are gone from the bucket too: a new user sending the same image stores it afresh.
+    const again = await newUser('Again');
+    await send('conv-again-1', [imageMsg], again.key);
+    await stored(6000, again.key);
+    assert.equal((await file(imageId, again.key)).status, 200);
+  });
+
+  // ---- admin page --------------------------------------------------------------
+
+  await check('the admin page is served with a strict content security policy', async () => {
+    const page = await fetch(`${base}/admin/`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-type'), /text\/html/);
+    const csp = page.headers.get('content-security-policy');
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /script-src 'self'/);
+    assert.doesNotMatch(csp, /unsafe-inline/);
+    const html = await page.text();
+    assert.doesNotMatch(html, /<script(?![^>]*\ssrc=)/, 'no inline scripts');
+    for (const asset of ['app.js', 'style.css']) assert.equal((await fetch(`${base}/admin/${asset}`)).status, 200);
+    // The page being public does not open the API behind it.
+    assert.equal((await fetch(`${base}/admin/users`)).status, 401);
+  });
+
+  await check('the user list carries spend, storage and key counts for the page', async () => {
+    const fresh = await newUser('Listed');
+    await call('POST', '/v1/messages', { key: fresh.key, body: msg() });
+    await spent(fresh.key, 0.0002);
+    const list = (await call('GET', '/admin/users', { admin: true })).json;
+    assert.match(list.period, /^\d{4}-\d{2}$/);
+    const row = list.users.find((u) => u.id === fresh.id);
+    assert.equal(row.spent_usd, 0.0002);
+    assert.equal(row.active_keys, 1);
+    assert.equal(row.storage_used_bytes, 0);
+    assert.equal(row.storage_limit_mb, 1024);
+  });
+
+  console.log(`\n${passed} checks passed`);
+} catch (e) {
+  console.error('\nFAILED:', e.message ?? e);
+  console.error('\n--- wrangler output ---\n' + log.slice(-3000));
+  process.exitCode = 1;
+} finally {
+  wrangler.kill('SIGTERM');
+  upstream.close();
+}

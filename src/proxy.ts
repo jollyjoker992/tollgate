@@ -1,0 +1,271 @@
+import type { Context } from 'hono';
+import { mayUse, newId } from './auth';
+import { CONVERSATION_HEADER, CONVERSATION_ID, conversationApi, saveTurn } from './conversations';
+import { errorResponse } from './errors';
+import { costMicro, microToUsd } from './pricing';
+import { upstreamHeaders, upstreamUrl } from './providers';
+import { quotaFor } from './quota';
+import { ReplyCollector, replyFromBody, type Reply } from './transcript';
+import type { Api, AppEnv, ModelRow } from './types';
+import { StreamMeter, usageFromBody, ZERO_USAGE, type Usage } from './usage';
+
+type Ctx = Context<AppEnv>;
+
+const DEFAULT_MAX_BODY = 10 * 1024 * 1024;
+/** Output tokens assumed when a request sets no limit and no cap applies. */
+const DEFAULT_OUTPUT_TOKENS = 4096;
+/**
+ * Most output tokens held against the budget while a request is in flight.
+ * Holding the full max_tokens would block a user's parallel requests (agents
+ * make many) long before the budget is really spent.
+ */
+const RESERVE_OUTPUT_TOKENS = 8192;
+
+const PASSED_BACK = ['content-type', 'request-id', 'x-request-id', 'retry-after'];
+
+interface Prepared {
+  body: Record<string, any>;
+  bytes: number;
+  model: ModelRow;
+}
+
+/** Looks a model up by its gateway id ("anthropic/claude-…") or by the vendor's own id. */
+async function findModel(db: D1Database, api: Api, name: string): Promise<ModelRow | null> {
+  const { results } = await db
+    .prepare('SELECT * FROM models WHERE id = ?1 OR upstream_model = ?1')
+    .bind(name)
+    .all<ModelRow>();
+  return (
+    results.find((m) => m.id === name) ??
+    (api === 'messages' ? results.find((m) => m.provider === 'anthropic') : results[0]) ??
+    null
+  );
+}
+
+/** Reads and checks the request: size, JSON, model exists, user may use it. */
+async function prepare(c: Ctx, api: Api): Promise<Prepared | Response> {
+  const { user } = c.get('auth');
+  const limit = Number(c.env.MAX_BODY_BYTES) || DEFAULT_MAX_BODY;
+  const tooLarge = () => errorResponse(api, 413, 'request_too_large', `Request body exceeds ${limit} bytes.`);
+
+  if (Number(c.req.header('content-length') ?? 0) > limit) return tooLarge();
+  const raw = await c.req.arrayBuffer();
+  if (raw.byteLength > limit) return tooLarge();
+
+  let body: any;
+  try {
+    body = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return errorResponse(api, 400, 'invalid_request_error', 'Request body is not valid JSON.');
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.model !== 'string') {
+    return errorResponse(api, 400, 'invalid_request_error', 'Request body must be a JSON object with a "model" string.');
+  }
+
+  const model = await findModel(c.env.DB, api, body.model);
+  if (!model || !model.enabled) {
+    return errorResponse(api, 404, 'not_found_error', `Model "${body.model}" is not available on this gateway.`);
+  }
+  if (api === 'messages' && model.provider !== 'anthropic') {
+    return errorResponse(api, 400, 'invalid_request_error', `Model "${model.id}" is not served by /v1/messages; use /v1/chat/completions.`);
+  }
+  if (!mayUse(user, model.id)) {
+    return errorResponse(api, 403, 'permission_error', `Your key is not allowed to use model "${model.id}".`);
+  }
+
+  body.model = model.upstream_model;
+  return { body, bytes: raw.byteLength, model };
+}
+
+/** Applies the output cap to the request and returns the output limit now in force. */
+function clampOutput(api: Api, body: Record<string, any>, model: ModelRow, userCap: number | null): number {
+  const caps = [userCap, model.max_output_tokens].filter((v): v is number => typeof v === 'number' && v > 0);
+  const cap = caps.length ? Math.min(...caps) : null;
+
+  const field =
+    api === 'messages' || typeof body.max_tokens === 'number'
+      ? 'max_tokens'
+      : typeof body.max_completion_tokens === 'number'
+        ? 'max_completion_tokens'
+        : null;
+
+  if (field && typeof body[field] === 'number') {
+    if (cap && body[field] > cap) body[field] = cap;
+    return body[field];
+  }
+  if (api === 'chat' && cap) {
+    // No limit given: set one. Newer OpenAI models reject `max_tokens`.
+    body[model.provider === 'openai' ? 'max_completion_tokens' : 'max_tokens'] = cap;
+    return cap;
+  }
+  return cap ?? DEFAULT_OUTPUT_TOKENS;
+}
+
+function passBack(upstream: Headers, requestId: string): Headers {
+  const headers = new Headers();
+  for (const name of PASSED_BACK) {
+    const value = upstream.get(name);
+    if (value) headers.set(name, value);
+  }
+  headers.set('x-tollgate-request-id', requestId);
+  return headers;
+}
+
+export async function proxy(c: Ctx, api: Api): Promise<Response> {
+  const started = Date.now();
+  const { user, keyId } = c.get('auth');
+
+  const prepared = await prepare(c, api);
+  if (prepared instanceof Response) return prepared;
+  const { body, bytes, model } = prepared;
+
+  // Conversation storage is opt-in per request, by header.
+  const conversationId = c.req.header(CONVERSATION_HEADER) ?? null;
+  if (conversationId !== null) {
+    if (!CONVERSATION_ID.test(conversationId)) {
+      return errorResponse(api, 400, 'invalid_request_error', `${CONVERSATION_HEADER} must be 8-64 letters, digits, "-" or "_".`);
+    }
+    if (!Array.isArray(body.messages)) {
+      return errorResponse(api, 400, 'invalid_request_error', '"messages" must be an array.');
+    }
+    const startedOn = await conversationApi(c.env.DB, user.id, conversationId);
+    if (startedOn && startedOn !== api) {
+      const path = startedOn === 'messages' ? '/v1/messages' : '/v1/chat/completions';
+      return errorResponse(api, 400, 'invalid_request_error', `Conversation "${conversationId}" was started on ${path} and can only continue there.`);
+    }
+  }
+
+  const maxOutput = clampOutput(api, body, model, user.max_output_tokens);
+  const stream = body.stream === true;
+  if (stream && api === 'chat') {
+    // Without this the vendor sends no token counts on a streamed response.
+    body.stream_options = { ...(body.stream_options ?? {}), include_usage: true };
+  }
+
+  const requestId = newId('req');
+  const quota = quotaFor(c.env, user.id);
+  const estimate = costMicro(
+    { input: Math.ceil(bytes / 4), output: Math.min(maxOutput, RESERVE_OUTPUT_TOKENS), cacheRead: 0, cacheWrite: 0 },
+    model,
+  );
+  const admitted = await quota.reserve({ id: requestId, budget: user.monthly_budget_micro, rpm: user.rpm, estimate });
+  if (!admitted.ok) {
+    if (admitted.reason === 'budget') {
+      return errorResponse(
+        api,
+        402,
+        'billing_error',
+        `Monthly budget used up ($${microToUsd(admitted.spent).toFixed(2)} of $${microToUsd(user.monthly_budget_micro).toFixed(2)}). It resets on the 1st (UTC).`,
+      );
+    }
+    const message =
+      admitted.reason === 'rate'
+        ? `Rate limit of ${user.rpm} requests per minute reached.`
+        : 'Your remaining budget is held by requests still in progress. Retry shortly.';
+    return errorResponse(api, 429, 'rate_limit_error', message, { 'retry-after': String(admitted.retryAfter) });
+  }
+
+  /** Settles the reservation with the real cost, writes the usage record, and stores the turn. */
+  const finish = async (status: number, usage: Usage, complete: boolean, reply: Reply | null = null): Promise<void> => {
+    const cost = costMicro(usage, model);
+    await quota.commit(requestId, cost);
+    await c.env.DB.prepare(
+      `INSERT INTO usage (id, user_id, key_id, model_id, endpoint, status, stream, complete,
+         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micro, duration_ms, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        requestId, user.id, keyId, model.id, api, status, stream ? 1 : 0, complete ? 1 : 0,
+        usage.input, usage.output, usage.cacheRead, usage.cacheWrite, cost, Date.now() - started, started,
+      )
+      .run();
+
+    if (conversationId !== null && status >= 200 && status < 300) {
+      await saveTurn(c.env.DB, {
+        userId: user.id, conversationId, api, modelId: model.id, requestId,
+        bucket: c.env.FILES, storageLimit: user.storage_limit_bytes,
+        system: api === 'messages' ? body.system : undefined,
+        messages: body.messages, reply, usage, cost, complete, now: started,
+      }).catch((e) => console.error('conversation save failed', requestId, e));
+    }
+  };
+  const settle = (status: number, usage: Usage, complete: boolean, reply: Reply | null = null) =>
+    c.executionCtx.waitUntil(finish(status, usage, complete, reply).catch((e) => console.error('settle failed', requestId, e)));
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(upstreamUrl(c.env, model.provider, api), {
+      method: 'POST',
+      headers: upstreamHeaders(c.env, model.provider, c.req.raw.headers),
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    console.error('upstream unreachable', requestId, e);
+    settle(0, ZERO_USAGE, true);
+    return errorResponse(api, 502, 'api_error', 'The upstream provider could not be reached.');
+  }
+
+  const headers = passBack(upstream.headers, requestId);
+  if (conversationId !== null) headers.set(CONVERSATION_HEADER, conversationId);
+
+  if (!upstream.ok) {
+    settle(upstream.status, ZERO_USAGE, true);
+    return new Response(upstream.body, { status: upstream.status, headers });
+  }
+
+  if (upstream.body && (upstream.headers.get('content-type') ?? '').includes('text/event-stream')) {
+    // One copy goes to the client untouched; the other is read here for the
+    // usage report. Reading our copy to the end keeps the count exact even if
+    // the client disconnects part-way.
+    const [toClient, toMeter] = upstream.body.tee();
+    const collector = conversationId !== null ? new ReplyCollector(api) : null;
+    const meter = new StreamMeter(api, collector ? (event) => collector.event(event) : undefined);
+    c.executionCtx.waitUntil(
+      (async () => {
+        const reader = toMeter.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            meter.push(value);
+          }
+        } catch (e) {
+          console.error('stream read failed', requestId, e);
+        }
+        const { usage, complete } = meter.result();
+        await finish(upstream.status, usage, complete, collector?.result() ?? null).catch((e) => console.error('settle failed', requestId, e));
+      })(),
+    );
+    return new Response(toClient, { status: upstream.status, headers });
+  }
+
+  const text = await upstream.text();
+  let usage: Usage | null = null;
+  let reply: Reply | null = null;
+  try {
+    const parsed = JSON.parse(text);
+    usage = usageFromBody(api, parsed);
+    if (conversationId !== null) reply = replyFromBody(api, parsed);
+  } catch {
+    // Not JSON: leave usage and reply unknown.
+  }
+  settle(upstream.status, usage ?? ZERO_USAGE, usage !== null, reply);
+  return new Response(text, { status: upstream.status, headers });
+}
+
+/** Anthropic token counting: checked like a request, but free and not metered. */
+export async function countTokens(c: Ctx): Promise<Response> {
+  const prepared = await prepare(c, 'messages');
+  if (prepared instanceof Response) return prepared;
+  const { body, model } = prepared;
+  try {
+    const upstream = await fetch(upstreamUrl(c.env, model.provider, 'count_tokens'), {
+      method: 'POST',
+      headers: upstreamHeaders(c.env, model.provider, c.req.raw.headers),
+      body: JSON.stringify(body),
+    });
+    return new Response(upstream.body, { status: upstream.status, headers: passBack(upstream.headers, newId('req')) });
+  } catch {
+    return errorResponse('messages', 502, 'api_error', 'The upstream provider could not be reached.');
+  }
+}

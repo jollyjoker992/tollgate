@@ -1,0 +1,279 @@
+# tollgate
+
+A multi-vendor LLM gateway on Cloudflare Workers. It holds the vendor API keys
+and gives each person their own key with a monthly budget, a model allowlist,
+a rate limit and an output cap. Every request is metered and logged.
+
+```
+client (SDK, agent, desktop app)
+   │  tg_… key
+   ▼
+tollgate Worker ── D1: users, keys, models, usage log, conversations
+   │            ├─ R2: files from conversations
+   │            └─ Durable Object per user: spend counter
+   ▼  vendor key
+Anthropic / OpenAI / Gemini   (directly, or through Cloudflare AI Gateway)
+```
+
+> [!WARNING]
+> **Disclaimer: you are responsible for how you run this.**
+>
+> tollgate is independent software. It is not affiliated with, endorsed by or
+> supported by Anthropic, OpenAI, Google or Cloudflare. It ships with no API
+> keys and grants no rights to any vendor's service.
+>
+> Whoever deploys it is the vendor's customer and is solely responsible for
+> complying with each vendor's terms and usage policies, and for everything
+> their users do through it. A breach can get the deployer's whole vendor
+> account suspended. In particular, as the terms read on 2026-12-30:
+>
+> - **Giving other people direct, API-shaped access is restricted.** Google's
+>   API terms prohibit offering third parties a client that works substantially
+>   like the API. OpenAI requires prior review and approval for a service that
+>   lets third parties access its models directly. Anthropic prohibits reselling
+>   or proxying access to Claude without its approval.
+> - **The supported use** is as the backend of your own application or agents,
+>   where your users use your product and not the raw API.
+> - **Use only API keys** from each vendor's developer platform. Never route
+>   requests through a consumer subscription login (Claude Pro/Max, ChatGPT
+>   Plus and the like) or its session tokens.
+> - **You owe your users** what the vendors and the law require: telling them
+>   they are talking to an AI, a privacy policy covering what you store
+>   (see [Privacy](#privacy)), age limits, and
+>   passing on each vendor's usage rules.
+>
+> Terms change. Read the current ones yourself before you deploy. Nothing here
+> is legal advice, and the software comes with no warranty (see [LICENSE](LICENSE)).
+
+## Client API
+
+Authenticate with a tollgate key as `x-api-key` or `Authorization: Bearer`.
+
+| Endpoint | Use |
+|---|---|
+| `POST /v1/messages` | Anthropic Messages API, passed through unchanged (tools, thinking, caching, streaming). Model is the plain Claude id. |
+| `POST /v1/messages/count_tokens` | Anthropic token counting. Free. |
+| `POST /v1/chat/completions` | OpenAI-compatible, for any vendor. Model is `<provider>/<model>`, e.g. `openai/…`, `google/…`, `anthropic/…`. |
+| `GET /v1/models` | Models this key may use. |
+| `GET /v1/me` | This key's budget, spend, limits and file storage used. |
+| `GET /v1/conversations`, `GET|PATCH|DELETE /v1/conversations/<id>` | Stored history; see [Conversation history](#conversation-history). |
+| `GET /v1/files/<id>` | A file from a stored conversation; see [Files](#files). |
+
+An Anthropic SDK or agent needs only a base URL and key change:
+
+```sh
+export ANTHROPIC_BASE_URL=https://tollgate.<you>.workers.dev
+export ANTHROPIC_API_KEY=tg_…
+```
+
+An OpenAI SDK uses `baseURL: "https://tollgate.<you>.workers.dev/v1"`.
+
+Refusals use the calling API's own error shape:
+
+| Status | Meaning |
+|---|---|
+| 401 | Missing, revoked or disabled key |
+| 402 | Monthly budget used up (resets on the 1st, UTC) |
+| 403 | Model not on this key's allowlist |
+| 404 | Model not registered |
+| 413 | Body larger than `MAX_BODY_BYTES` |
+| 429 | Rate limit, or remaining budget is held by in-flight requests; see `retry-after` |
+
+## Conversation history
+
+Storage is opt-in per request. Send a conversation id of your choosing
+(8-64 letters, digits, `-` or `_`; a UUID works) with a proxy request:
+
+```
+x-tollgate-conversation-id: 3f6c1c1e-8f1b-4f6e-9a55-0d2f6b7a1c11
+```
+
+The gateway then stores that request's messages and the vendor's reply under
+that id, for that user. A request without the header leaves no content behind,
+only the token counts in the usage log.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /v1/conversations?limit=&before=` | The caller's conversations, most recently active first, without messages. `next_before` pages. |
+| `GET /v1/conversations/<id>?after=&limit=&files=inline` | One conversation with its messages in order. `next_after` pages. |
+| `PATCH /v1/conversations/<id>` | Sets `title`. |
+| `DELETE /v1/conversations/<id>` | Deletes it and its messages. |
+
+What is kept:
+
+- **Per conversation:** `id`, `title` (the first user message until you set
+  one), `api` (which endpoint it uses), `model`, `system` prompt (Anthropic
+  format), `message_count`, token and cost totals, `created_at`, `updated_at`.
+- **Per message:** `seq`, `role`, and `message`, which is the message exactly
+  as the vendor API takes or returns it, so the list can be sent back as the
+  next request's `messages`.
+- **Per reply, as the vendor reported it:** `vendor_id` (`msg_…`,
+  `chatcmpl-…`), `model`, `stop_reason`, token `usage`, `cost_usd`,
+  `request_id` (matches the usage log) and `complete`. A streamed reply is
+  rebuilt into the same message a non-streamed response carries, including
+  tool calls and thinking blocks.
+
+How it stays in step with the client:
+
+- Each request carries the whole conversation so far. The gateway keeps the
+  stored messages that still match and replaces the rest, so an edited
+  message or a regenerated reply rewrites the tail and never duplicates it.
+- A conversation stays on the endpoint it started on.
+- A failed request stores nothing. A stream cut part-way stores the partial
+  reply with `complete: false`.
+- Files inside messages are stored apart from the text; see [Files](#files).
+  A message whose text alone is over 1 MB is replaced by a placeholder and
+  marked `truncated`.
+- Tool definitions are not stored.
+
+### Files
+
+Files that travel inside messages are part of the stored conversation, in
+both directions: images, PDFs and audio a user sends, and images a model
+returns. The vendor always receives the request unchanged. For storage, the
+file's bytes go to R2 and the message keeps a small reference:
+
+| Sent as | Stored as |
+|---|---|
+| Anthropic `{"type":"base64","media_type":…,"data":…}` | `{"type":"tollgate_file","file_id":"<id>","media_type":…,"bytes":…}` |
+| A `data:<type>;base64,…` URL (OpenAI `image_url`, `file_data`, generated `images`) | `"tollgate-file:<id>"` |
+| OpenAI `input_audio.data` | `"tollgate-file-raw:<id>"` |
+
+- **Reading.** Each stored message lists its `files` (`id`, `media_type`,
+  `bytes`). Fetch one with `GET /v1/files/<id>`, or read the conversation
+  with `?files=inline` to get every message back exactly as it was sent,
+  ready to replay. Inline reads are capped at 32 MB of files per call; page
+  with `limit` and `after` beyond that.
+- **Stored once.** A file's id is the SHA-256 of its bytes. Clients resend
+  the whole conversation every turn, and the same image sent again, in any
+  of a user's conversations, takes no more space.
+- **Storage limit.** Each user has `storage_limit_mb` (default 1024; 0 stores
+  no files). When a new file does not fit, the user's oldest stored files are
+  deleted to make room, except files the same request uses. A message that
+  loses a file this way keeps its reference, is marked `truncated`, and no
+  longer lists the file. A file larger than the whole limit is not kept: the
+  request still works, its reference id is prefixed `unstored-`, and the
+  message is marked `truncated`.
+- **Deletion.** A file is deleted when the last message using it is deleted
+  or replaced, and all of a user's files go when the user is deleted.
+- **Not covered.** Files uploaded to a vendor's own Files API and referenced
+  by a vendor file id are not proxied or stored, and neither are files a
+  vendor tool leaves on the vendor's side (for example code-execution
+  output). Payloads under 4 KB stay inline in the message.
+
+### Privacy
+
+Stored conversations sit in the deployment's D1 database as plain text, and
+their files in its R2 bucket. Users can read and delete only their own
+through the API, deleting a user deletes theirs, and there is no admin
+endpoint that reads them. Whoever operates the deployment can still read the
+database and the bucket, and must say so in their privacy policy.
+
+## Admin page
+
+`https://tollgate.<you>.workers.dev/admin/` is a web page for the same things
+the admin API does: an overview of the month's spend, users (limits, keys,
+reset, delete), models and prices, and the usage log.
+
+- Sign in with `ADMIN_TOKEN`. The page keeps it for the browser tab only and
+  sends it with each API call; closing the tab forgets it.
+- The page itself is public static content with no data in it; every figure
+  comes from `/admin/*` calls, which need the token.
+- It is served with a strict content security policy and loads nothing from
+  other sites.
+- There is one shared admin token: no per-admin accounts and no record of who
+  changed what. To put real logins in front of it, protect `/admin/*` with
+  Cloudflare Access.
+
+The files are in `public/admin/` (plain HTML, CSS and JavaScript, no build step).
+
+## Admin API
+
+All under `/admin`, with `Authorization: Bearer $ADMIN_TOKEN`.
+
+```sh
+A="authorization: Bearer $ADMIN_TOKEN"; J="content-type: application/json"; U=https://tollgate.<you>.workers.dev
+
+# Register a model with its price (USD per million tokens)
+curl -X PUT $U/admin/models/openai/<model> -H "$A" -H "$J" \
+  -d '{"input_price":1,"output_price":4,"cache_read_price":0.1,"max_output_tokens":16000}'
+
+# Create a user, then issue a key (shown once)
+curl -X POST $U/admin/users -H "$A" -H "$J" \
+  -d '{"name":"Ann","monthly_budget_usd":10,"rpm":20,"max_output_tokens":8000,"allowed_models":["anthropic/claude-sonnet-5-6"]}'
+curl -X POST $U/admin/users/<user_id>/keys -H "$A" -H "$J" -d '{"name":"laptop"}'
+```
+
+| Route | Action |
+|---|---|
+| `GET /models`, `PUT /models/<id>`, `DELETE /models/<id>` | Manage models and prices |
+| `GET /users`, `POST /users`, `GET|PATCH|DELETE /users/<id>` | Manage users; `GET` one includes current spend and storage used; `DELETE` also removes their conversations and files |
+| `POST /users/<id>/reset-usage` | Clear this month's spend |
+| `GET|POST /users/<id>/keys`, `DELETE /keys/<id>` | List, issue and revoke keys |
+| `GET /usage?user_id=&limit=` | Per-request usage log |
+| `GET /usage/summary?period=YYYY-MM` | Spend by user and model |
+
+User fields: `name`, `email`, `status` (`active`/`disabled`), `monthly_budget_usd`
+(0 = no access), `rpm` (0 = unlimited), `max_output_tokens`, `allowed_models`
+(model ids, or `["*"]`), `storage_limit_mb` (file storage; default 1024).
+
+## How limits work
+
+- **Budget.** Cost is computed from the vendor's reported token counts and the
+  model's prices. While a request is in flight, an estimate is held against the
+  budget, so parallel requests cannot overspend. A request is admitted while any
+  budget remains, so the last one can overshoot by at most its own cost.
+- **Streaming.** The stream passes through untouched; a copy is read for the
+  final usage report. If a stream is cut before that report arrives, output is
+  estimated from the text sent and the log row is marked `complete = 0`.
+- **Output cap.** `max_tokens` above the user's or model's cap is lowered to it.
+- **Cache writes** are charged at one rate; Anthropic's 1-hour cache writes cost
+  more upstream than is charged here.
+
+## Setup
+
+```sh
+npm install
+cp .dev.vars.example .dev.vars          # fill in for local dev
+npm run db:migrate:local && npm run dev
+```
+
+Deploy:
+
+```sh
+npx wrangler d1 create tollgate         # put the printed id in wrangler.jsonc
+npx wrangler r2 bucket create tollgate-files
+npm run db:migrate:remote
+npx wrangler secret put ADMIN_TOKEN
+npx wrangler secret put ANTHROPIC_API_KEY   # and OPENAI_API_KEY, GOOGLE_API_KEY
+npm run deploy
+TOLLGATE_URL=… ADMIN_TOKEN=… scripts/seed-claude-models.sh
+```
+
+Vendor keys must be API keys from each vendor's developer platform.
+
+### Through Cloudflare AI Gateway (optional)
+
+Set the base URLs in `wrangler.jsonc` to the gateway's provider endpoints:
+
+```
+ANTHROPIC_BASE_URL = https://gateway.ai.cloudflare.com/v1/<account_id>/<gateway_id>/anthropic
+OPENAI_BASE_URL    = https://gateway.ai.cloudflare.com/v1/<account_id>/<gateway_id>/openai
+```
+
+Set the `CF_AIG_TOKEN` secret if the gateway requires authentication. If the
+gateway stores the vendor keys (BYOK), leave the vendor key secrets unset.
+Google is sent straight to Gemini's OpenAI-compatible endpoint by default;
+routing it through AI Gateway is untested.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Tests
+
+```sh
+npm test          # unit tests: usage parsing, pricing, quota rules
+npm run smoke     # end to end: the real Worker locally against a fake vendor
+npm run typecheck
+```

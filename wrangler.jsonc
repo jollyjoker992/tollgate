@@ -1,0 +1,47 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tollgate",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+
+  // The admin web page, served at /admin/. Everything else reaches the Worker.
+  "assets": { "directory": "./public" },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tollgate",
+      // Replace with the id printed by `wrangler d1 create tollgate`.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Files taken out of stored conversation messages (images, PDFs, audio).
+  // Create it with `wrangler r2 bucket create tollgate-files`.
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "tollgate-files" }],
+
+  // One QuotaDO per user: the single place a user's spend is counted,
+  // so concurrent requests cannot overspend the budget.
+  "durable_objects": {
+    "bindings": [{ "name": "QUOTA", "class_name": "QuotaDO" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["QuotaDO"] }],
+
+  "vars": {
+    // Largest request body accepted, in bytes (10 MiB).
+    "MAX_BODY_BYTES": "10485760"
+
+    // Optional upstream overrides, e.g. to route through Cloudflare AI Gateway:
+    // "ANTHROPIC_BASE_URL": "https://gateway.ai.cloudflare.com/v1/<account_id>/<gateway_id>/anthropic",
+    // "OPENAI_BASE_URL": "https://gateway.ai.cloudflare.com/v1/<account_id>/<gateway_id>/openai"
+  }
+
+  // Secrets (set with `wrangler secret put <NAME>`):
+  //   ADMIN_TOKEN        required: bearer token for /admin/*
+  //   ANTHROPIC_API_KEY  vendor keys; omit one if AI Gateway holds it (BYOK)
+  //   OPENAI_API_KEY
+  //   GOOGLE_API_KEY
+  //   CF_AIG_TOKEN       only for an authenticated AI Gateway
+}
