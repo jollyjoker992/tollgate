@@ -22,6 +22,8 @@ export interface ChatMessage {
   sent?: { name: string; size: number }[];
   /** Files the model made in a file job. */
   outputs?: OutputFile[];
+  /** What the model said before each run of code: steps on the way, shown apart from the answer. */
+  steps?: string[];
   /** The model is running code on the files right now. */
   working?: boolean;
   state: 'done' | 'streaming' | 'stopped' | 'error';

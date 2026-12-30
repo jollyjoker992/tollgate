@@ -823,9 +823,16 @@ try {
     assert.equal(rounds.length, 2);
     assert.equal(rounds[1].body.container, 'container_1');
     assert.equal(rounds[1].body.messages.at(-1).role, 'assistant');
+    // What was said before the code ran is kept apart from the answer when the turn is stored.
+    const stepped = await call('POST', '/v1/chat/completions', { key: u.key, headers: { [CONV]: 'conv-job-steps' }, body: { model: 'anthropic/claude-test', stream: true, tollgate_code_execution: true, messages: [{ role: 'user', content: [part('a.xlsx', a), { type: 'text', text: 'long job' }] }] } });
+    assert.equal(stepped.status, 200);
+    let withSteps;
+    for (let i = 0; i < 30 && !withSteps?.messages?.length; i++) { await sleep(100); withSteps = (await call('GET', '/v1/conversations/conv-job-steps', { key: u.key })).json; }
+    assert.deepEqual(withSteps.messages[1].message.tollgate_steps, ['Working.']);
+    assert.equal(withSteps.messages[1].message.content, 'Merged 1 files.');
     assert.ok(lines(paused.text).some((c) => c.choices?.[0]?.delta?.files));
     assert.equal(live(), 0);
-    await spent(u.key, 0.0006);
+    await spent(u.key, 0.001);
 
     // With a conversation id, the turn is stored: the request without its files, and the result file with the reply.
     const kept = await call('POST', '/v1/chat/completions', {

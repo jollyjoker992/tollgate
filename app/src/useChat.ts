@@ -205,13 +205,14 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       let text = '';
       const images: string[] = [];
       const outputs: OutputFile[] = [];
+      const steps: string[] = [];
       let working = false;
       let frame = 0;
       const paint = (state: ChatMessage['state'], error?: string) =>
         setMessages((current) =>
           current.map((m) =>
             m.key === reply.key
-              ? { ...m, text, images: [...images], state, error, wire: { role: 'assistant', content: text }, outputs: outputs.length ? [...outputs] : undefined, working: working && state === 'streaming' }
+              ? { ...m, text, images: [...images], state, error, wire: { role: 'assistant', content: text }, outputs: outputs.length ? [...outputs] : undefined, steps: steps.length ? [...steps] : undefined, working: working && state === 'streaming' }
               : m,
           ),
         );
@@ -230,6 +231,9 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
           messages: [...(live.current.system ? [live.current.system] : []), ...(jobLast ? [...toHistory(history.slice(0, -1)), jobLast] : toHistory(history))],
           codeExecution: Boolean(jobLast),
           onWorking: () => {
+            // What was said so far was a step on the way, not the answer.
+            if (text.trim()) steps.push(text.trim());
+            text = '';
             working = true;
             schedule();
           },
@@ -239,6 +243,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
           },
           signal: abort.signal,
           onText: (chunk) => {
+            working = false;
             text += chunk;
             schedule();
           },
@@ -248,6 +253,8 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
           },
         });
         cancelAnimationFrame(frame);
+        // If nothing followed the last run of code, the last step is the answer.
+        if (!text.trim() && steps.length) text = steps.pop()!;
         paint('done');
       } catch (e) {
         cancelAnimationFrame(frame);

@@ -128,6 +128,14 @@ export const MessageView = memo(function MessageView({ message, isLast, busy, on
   const streaming = message.state === 'streaming';
   return (
     <article className={`msg assistant${streaming ? ' streaming' : ''}`} aria-label={t.assistant} aria-busy={streaming}>
+      {message.steps && message.steps.length > 0 && (
+        <details className="steps" open>
+          <summary>{t.stepsTaken(message.steps.length)}</summary>
+          <ol>
+            {message.steps.map((step, i) => <li key={i}><Markdown text={step} /></li>)}
+          </ol>
+        </details>
+      )}
       {message.text && <Markdown text={message.text} />}
       {streaming && (message.working || !message.text) && (
         <div className="thinking" role="status" aria-label={message.working ? t.workingOnFiles : t.writing}>

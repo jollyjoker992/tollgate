@@ -81,7 +81,8 @@ export function fromWire(wire: WireMessage, model?: string | null, complete = tr
   if (Array.isArray(wire.images)) for (const image of wire.images) urls.push(image?.image_url?.url);
 
   // Files the model produced are listed beside the message; they are not part of what is sent back as history.
-  const { tollgate_outputs: listed, ...message } = wire;
+  const { tollgate_outputs: listed, tollgate_steps: noted, ...message } = wire;
+  const steps = Array.isArray(noted) ? noted.filter((s): s is string => typeof s === 'string' && s.trim() !== '') : [];
   const outputs: OutputFile[] = Array.isArray(listed)
     ? listed.filter((o) => typeof o?.name === 'string' && typeof o?.file_id === 'string').map((o) => ({ name: o.name, type: String(o.type ?? ''), id: o.file_id }))
     : [];
@@ -95,10 +96,11 @@ export function fromWire(wire: WireMessage, model?: string | null, complete = tr
     files,
     ...(sent.length ? { sent } : {}),
     ...(outputs.length ? { outputs } : {}),
+    ...(steps.length ? { steps } : {}),
     lostImages: urls.length - images.length,
     state: complete ? 'done' : 'stopped',
     model: wire.role === 'assistant' ? model : undefined,
-    wire: listed === undefined ? wire : (message as WireMessage),
+    wire: listed === undefined && noted === undefined ? wire : (message as WireMessage),
   };
 }
 

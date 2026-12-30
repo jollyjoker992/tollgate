@@ -152,6 +152,8 @@ export class ChatStream {
   private id = '';
   private model = '';
   private text = '';
+  /** In a file job: what the model said before each run of code, one entry per step. */
+  private steps: string[] = [];
   private finish: string | null = null;
   private usage: Record<string, any> = {};
   private closed = false;
@@ -194,7 +196,10 @@ export class ChatStream {
   /** The reply so far, in the chat format, for storing. Null if nothing arrived. */
   reply(): Reply | null {
     if (!this.id && !this.text) return null;
-    return { message: { role: 'assistant', content: this.text }, vendorId: this.id || null, model: this.model || null, stopReason: this.finish };
+    // If nothing followed the last run of code, the last step is the answer.
+    const steps = [...this.steps];
+    const text = this.text.trim() || !steps.length ? this.text : steps.pop()!;
+    return { message: { role: 'assistant', content: text }, vendorId: this.id || null, model: this.model || null, stopReason: this.finish, ...(steps.length ? { steps } : {}) };
   }
 
   private chunk(delta: Record<string, any>, finish: string | null): string {
@@ -223,7 +228,20 @@ export class ChatStream {
       }
       case 'content_block_start':
         // Claude started running code: let the client show that work is under way.
-        return this.manual && e.content_block?.type === 'server_tool_use' ? this.chunk({ tollgate_status: 'working' }, null) : '';
+        if (!this.manual) return '';
+        if (e.content_block?.type === 'server_tool_use') {
+          // The model starts running code. What it has said so far was a step
+          // on the way, not the answer: the client is told to set it apart.
+          if (this.text.trim()) this.steps.push(this.text.trim());
+          this.text = '';
+          return this.chunk({ tollgate_status: 'working' }, null);
+        }
+        if (e.content_block?.type === 'text' && this.text && !this.text.endsWith('\n')) {
+          // Two pieces of text in a row are separate paragraphs.
+          this.text += '\n\n';
+          return this.chunk({ content: '\n\n' }, null);
+        }
+        return '';
       case 'content_block_delta':
         if (e.delta?.type === 'text_delta' && typeof e.delta.text === 'string' && e.delta.text) {
           this.text += e.delta.text;
