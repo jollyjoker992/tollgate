@@ -146,7 +146,19 @@ export async function saveTurn(db: D1Database, t: Turn): Promise<void> {
     adding.push({ seq, role: incoming[seq]!.role, original, ...renamed(await extractFiles(original)) });
   }
   if (t.reply) {
-    adding.push({ seq: t.messages.length, role: 'assistant', original: t.reply.message, ...renamed(await extractFiles(t.reply.message)) });
+    const reply = renamed(await extractFiles(t.reply.message));
+    // Files the model produced are stored like any other file of the turn.
+    // The message lists them by id; its hash stays that of the message alone.
+    if (t.reply.outputs?.length) {
+      const outputs = [];
+      for (const output of t.reply.outputs) {
+        const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', output.bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
+        reply.files.push({ hash, mediaType: output.type, data: output.bytes });
+        outputs.push({ name: output.name, type: output.type, file_id: hash, bytes: output.bytes.length });
+      }
+      reply.stripped = { ...(reply.stripped as object), tollgate_outputs: outputs };
+    }
+    adding.push({ seq: t.messages.length, role: 'assistant', original: t.reply.message, ...reply });
   }
   const plan = await storeFiles(db, t.bucket, t.userId, t.storageLimit, t.now, adding.flatMap((m) => m.files));
 
@@ -327,7 +339,9 @@ conversations.get('/:id', async (c) => {
 
   const loaded = new Map<string, LoadedFile>();
   if (inline) {
-    const distinct = new Map(links.map((f) => [f.id, f]));
+    // Files a model produced are downloaded one at a time from /v1/files/<id>, never put in place.
+    const produced = new Set(rows.flatMap((m) => (JSON.parse(m.content).tollgate_outputs ?? []).map((o: { file_id: string }) => o.file_id)));
+    const distinct = new Map(links.filter((f) => !produced.has(f.id)).map((f) => [f.id, f]));
     const total = [...distinct.values()].reduce((sum, f) => sum + f.bytes, 0);
     if (total > MAX_INLINE_FILE_BYTES) {
       return invalid(`These messages hold ${total} bytes of files, over the ${MAX_INLINE_FILE_BYTES}-byte inline limit. Page with "limit" and "after", or fetch files from /v1/files/<id>.`);

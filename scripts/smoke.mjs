@@ -25,7 +25,7 @@ execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tollgate', '--loc
   env: { ...process.env, CI: '1' },
 });
 
-const { server: upstream, seen, cutOff } = await startFakeUpstream(UPSTREAM_PORT);
+const { server: upstream, seen, cutOff, files: vendorFiles } = await startFakeUpstream(UPSTREAM_PORT);
 const vars = {
   ADMIN_TOKEN: ADMIN,
   ANTHROPIC_API_KEY: 'vendor-anthropic',
@@ -696,7 +696,7 @@ try {
     assert.match(sent.body.metadata.user_id, /^[0-9a-f]{32}$/);
     const { metadata, ...rest } = sent.body;
     assert.deepEqual(rest, {
-      model: 'claude-test', max_tokens: 4000, system: 'Be brief.', temperature: 1, stop_sequences: ['END'],
+      model: 'claude-test', max_tokens: 4000, system: 'Be brief.', stop_sequences: ['END'],
       messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }, { type: 'text', text: 'hi' }] }],
     });
     await spent(u.key, 0.0002);
@@ -770,6 +770,126 @@ try {
   });
 
   // ---- admin page --------------------------------------------------------------
+
+  // ---- file jobs: Claude works on real files with code ---------------------------------
+
+  await check('a file job uploads the files, lets Claude run code on them, returns the result file, and leaves nothing at the vendor', async () => {
+    const u = await newUser('Merger');
+    const book = (n) => randomBytes(3000 + n);
+    const [a, b] = [book(1), book(2)];
+    const part = (name, bytes) => ({ type: 'file', file: { filename: name, file_data: `data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,${bytes.toString('base64')}` } });
+    const job = (text, parts, over = {}) => call('POST', '/v1/chat/completions', {
+      key: u.key,
+      body: { model: 'anthropic/claude-test', stream: true, tollgate_code_execution: true, temperature: 0.2, messages: [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: [...parts, { type: 'text', text }] }], ...over },
+    });
+    const lines = (text) => text.split('\n\n').filter(Boolean).map((l) => (l === 'data: [DONE]' ? '[DONE]' : JSON.parse(l.slice(6))));
+    const live = () => [...vendorFiles.values()].filter((f) => !f.deleted).length;
+
+    const before = seen.length;
+    const res = await job('Merge these into one workbook', [part('jan.xlsx', a), part('feb "final".xlsx', b)]);
+    assert.equal(res.status, 200);
+    const out = lines(res.text);
+    assert.equal(out.at(-1), '[DONE]');
+    assert.equal(out.filter((c) => c.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join(''), 'Merged 2 files.');
+    assert.ok(out.some((c) => c.choices?.[0]?.delta?.tollgate_status === 'working'), 'the client is told work is under way');
+    const made = out.find((c) => c.choices?.[0]?.delta?.files).choices[0].delta.files;
+    assert.deepEqual(made.map((f) => f.name), ['merged.xlsx']);
+    const expected = Buffer.concat([Buffer.from('MERGED jan.xlsx+feb _final_.xlsx:'), a, b]);
+    assert.ok(Buffer.from(made[0].data, 'base64').equals(expected), 'the file Claude made arrives intact, built from both inputs');
+
+    // What the vendor saw: two uploads that expire on their own, then one request with the tool and the files.
+    const calls = seen.slice(before);
+    const uploads = calls.filter((c) => c.path === '/v1/files' && c.method === 'POST');
+    assert.equal(uploads.length, 2);
+    assert.ok(uploads.every((c) => c.headers['anthropic-version'] === '2026-10-21' && c.headers['x-api-key'] === 'vendor-anthropic'));
+    assert.deepEqual([...vendorFiles.values()].filter((f) => !f.generated).slice(-2).map((f) => [f.filename, f.expires, f.bytes.length]), [['jan.xlsx', 3600, 3001], ['feb _final_.xlsx', 3600, 3002]]);
+    const request = calls.find((c) => c.path === '/v1/messages').body;
+    assert.deepEqual(request.tools, [{ type: 'code_execution_20250825', name: 'code_execution' }]);
+    assert.equal(request.temperature, undefined, 'no sampling setting is sent');
+    assert.match(request.system, /^Be brief\.\n\n.*\$OUTPUT_DIR/s);
+    assert.deepEqual(request.messages.at(-1).content.map((b) => b.type), ['text', 'container_upload', 'container_upload']);
+    assert.match(request.metadata.user_id, /^[0-9a-f]{32}$/);
+
+    // Nothing is left behind: every upload and the result were deleted.
+    assert.equal(live(), 0, 'no file remains at the vendor');
+    assert.equal(calls.filter((c) => c.method === 'DELETE').length, 3);
+    await spent(u.key, 0.0002);
+
+    // A turn the API pauses is continued in the same container, without the client noticing.
+    const paused = await job('long job', [part('a.xlsx', a)]);
+    const text = lines(paused.text).filter((c) => c.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('');
+    assert.equal(text, 'Working. Merged 1 files.');
+    const rounds = seen.filter((c) => c.path === '/v1/messages' && c.body.messages?.some((m) => m.role === 'user' && m.content?.some?.((p) => p.text === 'long job')));
+    assert.equal(rounds.length, 2);
+    assert.equal(rounds[1].body.container, 'container_1');
+    assert.equal(rounds[1].body.messages.at(-1).role, 'assistant');
+    assert.ok(lines(paused.text).some((c) => c.choices?.[0]?.delta?.files));
+    assert.equal(live(), 0);
+    await spent(u.key, 0.0006);
+
+    // With a conversation id, the turn is stored: the request without its files, and the result file with the reply.
+    const kept = await call('POST', '/v1/chat/completions', {
+      key: u.key, headers: { [CONV]: 'conv-file-job' },
+      body: { model: 'anthropic/claude-test', stream: true, tollgate_code_execution: true, messages: [{ role: 'user', content: [{ type: 'text', text: '<attached-file name="a.xlsx"/>' }, part('a.xlsx', a), { type: 'text', text: 'Tidy this' }] }] },
+    });
+    assert.equal(kept.status, 200);
+    let saved;
+    for (let i = 0; i < 30 && !saved?.messages?.length; i++) { await sleep(100); saved = (await call('GET', '/v1/conversations/conv-file-job?files=inline', { key: u.key })).json; }
+    assert.deepEqual(saved.messages[0].message, { role: 'user', content: [{ type: 'text', text: '<attached-file name="a.xlsx"/>' }, { type: 'text', text: 'Tidy this' }] }, 'the uploaded file is not kept');
+    const [listed] = saved.messages[1].message.tollgate_outputs;
+    assert.deepEqual([listed.name, listed.bytes], ['merged.xlsx', 'MERGED a.xlsx:'.length + a.length]);
+    assert.equal(saved.messages[1].message.content, 'Merged 1 files.');
+    const fetched = await fetch(`${base}/v1/files/${listed.file_id}`, { headers: { 'x-api-key': u.key } });
+    assert.ok(Buffer.from(await fetched.arrayBuffer()).equals(Buffer.concat([Buffer.from('MERGED a.xlsx:'), a])), 'the result file can be downloaded later');
+    const other = await newUser('Stranger');
+    assert.equal((await fetch(`${base}/v1/files/${listed.file_id}`, { headers: { 'x-api-key': other.key } })).status, 404, "another user cannot fetch it");
+    // Continuing the chat keeps the stored turn (and its file) as it is.
+    const next = await call('POST', '/v1/chat/completions', {
+      key: u.key, headers: { [CONV]: 'conv-file-job' },
+      body: { model: 'anthropic/claude-test', messages: [saved.messages[0].message, { role: 'assistant', content: 'Merged 1 files.' }, { role: 'user', content: 'Thanks' }] },
+    });
+    assert.equal(next.status, 200);
+    await sleep(600);
+    saved = (await call('GET', '/v1/conversations/conv-file-job', { key: u.key })).json;
+    assert.equal(saved.messages.length, 4);
+    assert.equal(saved.messages[1].message.tollgate_outputs[0].file_id, listed.file_id);
+    assert.equal((await fetch(`${base}/v1/files/${listed.file_id}`, { headers: { 'x-api-key': u.key } })).status, 200);
+    assert.equal(live(), 0);
+
+    // Refused before anything is uploaded.
+    const uploadsBefore = vendorFiles.size;
+    assert.equal((await job('x', [], {})).status, 400);
+    assert.equal((await job('x', [part('a.xlsx', a)], { stream: false })).status, 400);
+    assert.equal((await job('x', [part('a.xlsx', a)], { model: 'openai/gpt-test' })).status, 400);
+    assert.equal((await job('x', Array.from({ length: 11 }, (_, i) => part(`f${i}.xlsx`, Buffer.from('tiny'))))).status, 400, 'more than ten files');
+    assert.equal(vendorFiles.size, uploadsBefore);
+  });
+
+  await check('a file job the client abandons is stopped at the vendor and its files are still deleted', async () => {
+    const u = await newUser('Leaver');
+    const before = cutOff.length;
+    const abort = new AbortController();
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST', signal: abort.signal, headers: { 'x-api-key': u.key, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'anthropic/claude-test', stream: true, tollgate_code_execution: true,
+        messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'big.xlsx', file_data: `data:application/octet-stream;base64,${randomBytes(2000).toString('base64')}` } }, { type: 'text', text: 'slow job' }] }] }),
+    });
+    const reader = res.body.getReader();
+    let got = '';
+    while (!got.includes('tollgate_status')) {
+      const { done, value } = await reader.read();
+      assert.ok(!done, 'the stream ended before the test could leave');
+      got += new TextDecoder().decode(value);
+    }
+    abort.abort();
+    const left = Date.now();
+    for (let i = 0; i < 55 && [...vendorFiles.values()].some((f) => !f.deleted); i++) await sleep(100);
+    assert.ok(Date.now() - left < 5000, 'the job ended well before the 6 s the code run would have taken');
+    assert.equal([...vendorFiles.values()].filter((f) => !f.deleted).length, 0, 'the upload was deleted even though nobody waited for the result');
+    assert.deepEqual(cutOff.slice(before), ['job']);
+    const row = (await call('GET', `/admin/usage?user_id=${u.id}`, { admin: true })).json.usage[0];
+    assert.equal(row.complete, 0);
+  });
 
   await check('the admin page is served with a strict content security policy', async () => {
     const page = await fetch(`${base}/admin/`);

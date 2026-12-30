@@ -6,6 +6,11 @@ export interface Reply {
   vendorId: string | null;
   model: string | null;
   stopReason: string | null;
+  /**
+   * Files the model produced alongside the message (a file job). Stored with
+   * the conversation; the message lists them under `tollgate_outputs`.
+   */
+  outputs?: { name: string; type: string; bytes: Uint8Array }[];
 }
 
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);

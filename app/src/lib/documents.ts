@@ -74,17 +74,33 @@ export function decodeText(bytes: Uint8Array): string | null {
 
 class Refused extends Error {}
 
-/** Reads one attached file. Throws an Error whose message says, in the user's language, why a file was refused. */
+/**
+ * Refuses what may never be attached in any form: programs and system files
+ * (by name or by content), empty files, and files over the size limit. Throws
+ * an Error whose message says why, in the user's language.
+ */
+export async function assertAttachable(file: File): Promise<void> {
+  const t = strings();
+  const name = file.name || t.thatFile;
+  if (PROGRAMS.has(extensionOf(name))) throw new Refused(t.isProgram(name));
+  if (file.size > MAX_FILE_BYTES) throw new Refused(t.over20Mb(name));
+  if (file.size === 0) throw new Refused(t.isEmpty(name));
+  if (isProgram(new Uint8Array(await file.slice(0, 16).arrayBuffer()))) throw new Refused(t.isProgram(name));
+}
+
+/** Sound, video and fonts: code in the sandbox can do little a user would want with these, so they stay refused. */
+export const worthWorkingOn = (name: string): boolean => !['audio', 'video', 'font'].includes(NO_TEXT.get(extensionOf(name)) ?? '');
+
+/** Files that are worked on as files by default, because their text alone loses too much (formulas, layout). */
+export const isSpreadsheet = (name: string): boolean => ['xlsx', 'xlsm', 'xls'].includes(extensionOf(name));
+
+/** Reads one attached file as text. Throws an Error whose message says, in the user's language, why it could not be. */
 export async function readDocument(file: File): Promise<DocFile> {
+  await assertAttachable(file);
   const t = strings();
   const name = file.name || t.thatFile;
   const ext = extensionOf(name);
-  if (PROGRAMS.has(ext)) throw new Refused(t.isProgram(name));
-  if (file.size > MAX_FILE_BYTES) throw new Refused(t.over20Mb(name));
-  if (file.size === 0) throw new Refused(t.isEmpty(name));
-
   const bytes = new Uint8Array(await file.arrayBuffer());
-  if (isProgram(bytes)) throw new Refused(t.isProgram(name));
 
   let text: string | null;
   const kind = NO_TEXT.get(ext);

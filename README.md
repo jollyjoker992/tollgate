@@ -123,6 +123,49 @@ Refusals use the calling API's own error shape:
 | 413 | Body larger than `MAX_BODY_BYTES` |
 | 429 | Rate limit, or remaining budget is held by in-flight requests; see `retry-after` |
 
+## Working on files with code (Claude models)
+
+A chat request for a Claude model can carry real files for Claude to work on
+with code, in Anthropic's code execution sandbox: merge spreadsheets, convert
+documents, clean data, and hand back new files.
+
+```jsonc
+POST /v1/chat/completions
+{
+  "model": "anthropic/claude-sonnet-5-6",
+  "stream": true,                       // required
+  "tollgate_code_execution": true,
+  "messages": [{ "role": "user", "content": [
+    { "type": "file", "file": { "filename": "jan.xlsx", "file_data": "data:...;base64,..." } },
+    { "type": "text", "text": "Merge these into one workbook." }
+  ]}]
+}
+```
+
+Everything happens inside that one request:
+
+1. the files (at most 10, within `MAX_BODY_BYTES`) are uploaded to Anthropic, set to expire after one hour;
+2. Claude runs code on them in a fresh container;
+3. the stream carries the reply as usual, a `delta.tollgate_status: "working"` chunk while code runs, and near the end one `delta.files` chunk: `[{ name, type, data }]` (base64) with the files Claude made;
+4. every file, uploaded and produced, is deleted at Anthropic, also when the client leaves early or the job fails.
+
+No vendor file id or container id is ever accepted from or shown to a client,
+and a container is never reused between requests, so one user's files cannot be
+reached from another user's request. If the delete in step 4 fails, the upload
+still expires within the hour. Anthropic may keep container data for up to 30
+days on its side; code execution is not covered by zero data retention.
+
+With a conversation id, the turn is stored like any other. The uploaded files
+are **not** kept (the stored message is the request without its `file` parts).
+The files Claude made are kept with the reply, within the user's storage
+limit: the stored assistant message lists them as
+`tollgate_outputs: [{ name, type, file_id, bytes }]`, and each is downloaded
+from `/v1/files/<file_id>`.
+
+Token use is metered as usual. Container time is billed by Anthropic to the
+gateway owner (free up to a monthly allowance, then per container-hour) and is
+not charged against a user's budget.
+
 ## Conversation history
 
 Storage is opt-in per request. Send a conversation id of your choosing

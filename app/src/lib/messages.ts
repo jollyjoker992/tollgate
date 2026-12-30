@@ -1,5 +1,5 @@
 import type { DocFile } from './documents';
-import type { ChatMessage, Part, WireMessage } from './types';
+import type { ChatMessage, OutputFile, Part, WireMessage } from './types';
 
 let counter = 0;
 export const newKey = (): string => `m${Date.now().toString(36)}${(counter++).toString(36)}`;
@@ -22,6 +22,34 @@ export function userMessage(text: string, images: string[], files: DocFile[] = [
   return { key: newKey(), role: 'user', text, images, files, lostImages: 0, state: 'done', wire: { role: 'user', content } };
 }
 
+/**
+ * A file sent as it is, for the model to work on with code. Its bytes go once,
+ * with the turn; what stays in the conversation is this note of its name.
+ */
+const SENT_PART = /^<attached-file name="([^"\n]*)" bytes="(\d+)" note="sent once as a real file to be worked on with code; not kept"\/>$/;
+const sentPart = (file: { name: string; size: number }): Part => ({
+  type: 'text',
+  text: `<attached-file name="${file.name.replace(/["<>\r\n]/g, '_')}" bytes="${file.size}" note="sent once as a real file to be worked on with code; not kept"/>`,
+});
+
+/**
+ * A message whose files go to the model as real files (a file job). The
+ * request carries the files right after these parts; the gateway takes them
+ * out, so what it stores is exactly this message.
+ */
+export function jobMessage(text: string, images: string[], sent: { name: string; size: number }[]): ChatMessage {
+  const content: Part[] = [...images.map((url): Part => ({ type: 'image_url', image_url: { url } })), ...sent.map(sentPart), ...(text ? [{ type: 'text', text } as Part] : [])];
+  return { key: newKey(), role: 'user', text, images, files: [], sent, lostImages: 0, state: 'done', wire: { role: 'user', content } };
+}
+
+/** The request form of a job message: the same parts, with the real files (as data URLs) placed before the typed text. */
+export function withJobFiles(wire: WireMessage, files: { name: string; dataUrl: string }[]): WireMessage {
+  const parts = wire.content as Part[];
+  const at = parts.findLastIndex((p) => p.type === 'text' && SENT_PART.test(p.text)) + 1;
+  const real = files.map((f) => ({ type: 'file', file: { filename: f.name, file_data: f.dataUrl } })) as unknown as Part[];
+  return { ...wire, content: [...parts.slice(0, at), ...real, ...parts.slice(at)] };
+}
+
 export function assistantMessage(text: string, images: string[], state: ChatMessage['state'], model?: string | null): ChatMessage {
   return { key: newKey(), role: 'assistant', text, images, files: [], lostImages: 0, state, model, wire: { role: 'assistant', content: text } };
 }
@@ -36,18 +64,27 @@ export function fromWire(wire: WireMessage, model?: string | null, complete = tr
   const texts: string[] = [];
   const files: DocFile[] = [];
   const urls: unknown[] = [];
+  const sent: { name: string; size: number }[] = [];
   if (typeof wire.content === 'string') texts.push(wire.content);
   else if (Array.isArray(wire.content)) {
     for (const part of wire.content) {
       if (part?.type === 'text' && typeof part.text === 'string') {
         const file = wire.role === 'user' ? FILE_PART.exec(part.text) : null;
+        const job = wire.role === 'user' ? SENT_PART.exec(part.text) : null;
         if (file) files.push({ name: file[1]!, text: file[2]! });
+        else if (job) sent.push({ name: job[1]!, size: Number(job[2]) });
         else texts.push(part.text);
       }
       else if (part?.type === 'image_url') urls.push(part.image_url?.url);
     }
   }
   if (Array.isArray(wire.images)) for (const image of wire.images) urls.push(image?.image_url?.url);
+
+  // Files the model produced are listed beside the message; they are not part of what is sent back as history.
+  const { tollgate_outputs: listed, ...message } = wire;
+  const outputs: OutputFile[] = Array.isArray(listed)
+    ? listed.filter((o) => typeof o?.name === 'string' && typeof o?.file_id === 'string').map((o) => ({ name: o.name, type: String(o.type ?? ''), id: o.file_id }))
+    : [];
 
   const images = urls.filter(showable);
   return {
@@ -56,10 +93,12 @@ export function fromWire(wire: WireMessage, model?: string | null, complete = tr
     text: texts.join('\n\n'),
     images,
     files,
+    ...(sent.length ? { sent } : {}),
+    ...(outputs.length ? { outputs } : {}),
     lostImages: urls.length - images.length,
     state: complete ? 'done' : 'stopped',
     model: wire.role === 'assistant' ? model : undefined,
-    wire,
+    wire: listed === undefined ? wire : (message as WireMessage),
   };
 }
 

@@ -2,9 +2,9 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { DocFile } from '../lib/documents';
 import { useStrings } from '../lib/i18n';
 import { isSendKey, useSettings } from '../lib/settings';
-import type { ChatMessage } from '../lib/types';
-import { sizeOf } from './Composer';
-import { EditIcon, FileIcon, RetryIcon } from './Icons';
+import type { ChatMessage, OutputFile } from '../lib/types';
+import { bytesOf, sizeOf } from './Composer';
+import { DownloadIcon, EditIcon, FileIcon, RetryIcon } from './Icons';
 import { CopyButton, Markdown } from './Markdown';
 
 interface Props {
@@ -15,6 +15,7 @@ interface Props {
   onEdit: (key: string, text: string) => void;
   onZoom: (url: string) => void;
   onOpenFile: (file: DocFile) => void;
+  onDownload: (file: OutputFile) => void;
 }
 
 function Files({ files, onOpen }: { files: DocFile[]; onOpen: (file: DocFile) => void }) {
@@ -87,7 +88,7 @@ function Editor({ initial, onSave, onCancel }: { initial: string; onSave: (text:
   );
 }
 
-export const MessageView = memo(function MessageView({ message, isLast, busy, onRetry, onEdit, onZoom, onOpenFile }: Props) {
+export const MessageView = memo(function MessageView({ message, isLast, busy, onRetry, onEdit, onZoom, onOpenFile, onDownload }: Props) {
   const t = useStrings();
   const [editing, setEditing] = useState(false);
 
@@ -96,6 +97,17 @@ export const MessageView = memo(function MessageView({ message, isLast, busy, on
       <article className="msg user" aria-label={t.you}>
         <Images message={message} onZoom={onZoom} />
         <Files files={message.files} onOpen={onOpenFile} />
+        {message.sent && message.sent.length > 0 && (
+          <div className="files">
+            {message.sent.map((file, i) => (
+              <span className="file-chip sent" key={i}>
+                <FileIcon />
+                <span className="doc-name">{file.name}</span>
+                <span className="doc-size">{bytesOf(file.size)}</span>
+              </span>
+            ))}
+          </div>
+        )}
         {editing ? (
           <Editor initial={message.text} onCancel={() => setEditing(false)} onSave={(text) => { setEditing(false); onEdit(message.key, text); }} />
         ) : (
@@ -116,7 +128,24 @@ export const MessageView = memo(function MessageView({ message, isLast, busy, on
   const streaming = message.state === 'streaming';
   return (
     <article className={`msg assistant${streaming ? ' streaming' : ''}`} aria-label={t.assistant} aria-busy={streaming}>
-      {message.text ? <Markdown text={message.text} /> : streaming && <div className="thinking" aria-label={t.writing}><i /><i /><i /></div>}
+      {message.text && <Markdown text={message.text} />}
+      {streaming && (message.working || !message.text) && (
+        <div className="thinking" role="status" aria-label={message.working ? t.workingOnFiles : t.writing}>
+          <i /><i /><i />
+          {message.working && <span>{t.workingOnFiles}</span>}
+        </div>
+      )}
+      {message.outputs && message.outputs.length > 0 && (
+        <div className="outputs">
+          {message.outputs.map((file, i) => (
+            <button type="button" className="file-chip output" key={i} onClick={() => onDownload(file)} title={t.download(file.name)} aria-label={t.download(file.name)}>
+              <FileIcon />
+              <span className="doc-name">{file.name}</span>
+              <DownloadIcon />
+            </button>
+          ))}
+        </div>
+      )}
       <Images message={message} onZoom={onZoom} />
       {message.state === 'stopped' && <p className="note">{message.text ? t.stopped : t.stoppedEmpty}</p>}
       {message.state === 'error' && (

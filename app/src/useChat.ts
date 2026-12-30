@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, streamChat } from './lib/api';
 import { strings } from './lib/i18n';
-import { assistantMessage, fromWire, toHistory, userMessage } from './lib/messages';
+import { assistantMessage, fromWire, jobMessage, toHistory, userMessage, withJobFiles } from './lib/messages';
 import { settings } from './lib/settings';
 import { lastModel, rememberModel } from './lib/storage';
 import type { DocFile } from './lib/documents';
-import type { ChatMessage, ConversationMeta, Me, Model, Session, WireMessage } from './lib/types';
+import type { ChatMessage, ConversationMeta, Me, Model, OutputFile, Session, WireMessage } from './lib/types';
 
 const message = (e: unknown): string => (e instanceof Error && e.message ? e.message : strings().somethingWrong);
 
@@ -166,9 +166,35 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
     [session],
   );
 
-  /** Streams a reply to `history` (which ends with the user's message). `title` names a conversation this starts. */
+  /**
+   * The real files of file jobs sent from this page, by message key. They are
+   * kept only in memory (so a job can be tried again), never stored.
+   */
+  const jobFiles = useRef(new Map<string, File[]>());
+
+  /**
+   * Streams a reply to `history` (which ends with the user's message). `title`
+   * names a conversation this starts. If that message is a file job, its real
+   * files go inside this one request.
+   */
   const run = useCallback(
     async (history: ChatMessage[], conversationId: string, title?: string) => {
+      const asked = history.at(-1)!;
+      let jobLast: WireMessage | undefined;
+      if (asked.sent?.length) {
+        const files = jobFiles.current.get(asked.key);
+        // After a reload the files are no longer here; they were never stored.
+        if (!files) return setNotice(strings().attachAgain);
+        const dataUrl = (file: File) =>
+          new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result).replace(/^data:[^;,]*/, `data:${file.type || 'application/octet-stream'}`));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(file);
+          });
+        jobLast = withJobFiles(asked.wire, await Promise.all(files.map(async (file) => ({ name: file.name, dataUrl: await dataUrl(file) }))));
+      }
+
       const reply = assistantMessage('', [], 'streaming', live.current.model);
       setMessages([...history, reply]);
       setBusy(true);
@@ -178,10 +204,16 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
 
       let text = '';
       const images: string[] = [];
+      const outputs: OutputFile[] = [];
+      let working = false;
       let frame = 0;
       const paint = (state: ChatMessage['state'], error?: string) =>
         setMessages((current) =>
-          current.map((m) => (m.key === reply.key ? { ...m, text, images: [...images], state, error, wire: { role: 'assistant', content: text } } : m)),
+          current.map((m) =>
+            m.key === reply.key
+              ? { ...m, text, images: [...images], state, error, wire: { role: 'assistant', content: text }, outputs: outputs.length ? [...outputs] : undefined, working: working && state === 'streaming' }
+              : m,
+          ),
         );
       // Text arrives faster than it is worth drawing: draw at most once per frame.
       const schedule = () => {
@@ -195,7 +227,16 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         await streamChat(session, {
           conversationId,
           model: live.current.model,
-          messages: [...(live.current.system ? [live.current.system] : []), ...toHistory(history)],
+          messages: [...(live.current.system ? [live.current.system] : []), ...(jobLast ? [...toHistory(history.slice(0, -1)), jobLast] : toHistory(history))],
+          codeExecution: Boolean(jobLast),
+          onWorking: () => {
+            working = true;
+            schedule();
+          },
+          onFiles: (files) => {
+            outputs.push(...files);
+            schedule();
+          },
           signal: abort.signal,
           onText: (chunk) => {
             text += chunk;
@@ -224,21 +265,27 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
   );
 
   const send = useCallback(
-    (text: string, images: string[], files: DocFile[] = []) => {
+    (text: string, images: string[], files: DocFile[] = [], job: File[] | null = null) => {
       const now = live.current;
-      if (now.busy || !now.model || (!text && !images.length && !files.length)) return;
+      if (now.busy || !now.model || (!text && !images.length && !files.length && !job?.length)) return;
       let id = now.activeId;
       let title: string | undefined;
       if (!id) {
         id = crypto.randomUUID();
         const instructions = settings().instructions.trim();
         live.current.system = instructions ? { role: 'system', content: instructions } : null;
-        title = (text.replace(/\s+/g, ' ').slice(0, 80) || files.map((f) => f.name).join(', ').slice(0, 80) || strings().imageTitle).trim();
+        title = (text.replace(/\s+/g, ' ').slice(0, 80) || [...files, ...(job ?? [])].map((f) => f.name).join(', ').slice(0, 80) || strings().imageTitle).trim();
         setActiveId(id);
         const placeholder: ConversationMeta = { id, title, model: now.model, message_count: 0, updated_at: Date.now() };
         setConversations((list) => [placeholder, ...list]);
       }
-      void run([...now.messages.filter((m) => m.state !== 'error'), userMessage(text, images, files)], id, title);
+      let message = userMessage(text, images, files);
+      if (job?.length) {
+        // A file job: the files go once, as they are, inside the request.
+        message = jobMessage(text, images, job.map((f) => ({ name: f.name, size: f.size })));
+        jobFiles.current.set(message.key, job);
+      }
+      void run([...now.messages.filter((m) => m.state !== 'error'), message], id, title);
     },
     [run],
   );
@@ -258,7 +305,13 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       const index = now.messages.findIndex((m) => m.key === key);
       const original = now.messages[index];
       if (now.busy || !now.activeId || !original || original.role !== 'user') return;
-      void run([...now.messages.slice(0, index), userMessage(text, original.images, original.files)], now.activeId);
+      let edited = userMessage(text, original.images, original.files);
+      if (original.sent?.length) {
+        edited = jobMessage(text, original.images, original.sent);
+        const files = jobFiles.current.get(original.key);
+        if (files) jobFiles.current.set(edited.key, files);
+      }
+      void run([...now.messages.slice(0, index), edited], now.activeId);
     },
     [run],
   );

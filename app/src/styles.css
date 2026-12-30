@@ -405,3 +405,16 @@ kbd { font: 11.5px var(--mono); padding: 2px 6px; border-radius: 6px; border: 1p
   .choice { display: flex; }
   .choice button { flex: 1 1 auto; padding-inline: 8px; white-space: nowrap; }
 }
+
+/* ---- file jobs ---- */
+button.pill.toggle { color: var(--muted); }
+button.pill.toggle.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button.pill.toggle.on:hover:not(:disabled) { background: var(--accent); opacity: 0.88; }
+button.pill.toggle:disabled { opacity: 1; cursor: default; }
+.work-hint { margin: 2px 8px 0; font-size: 12.5px; color: var(--muted); }
+.file-chip.sent { cursor: default; }
+.outputs { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 2px; }
+.file-chip.output { background: var(--raised); box-shadow: var(--shadow); padding-right: 12px; }
+.file-chip.output > svg:last-child { color: var(--text); }
+.thinking span { margin-left: 6px; color: var(--muted); font-size: 13.5px; line-height: 7px; }
+.thinking { align-items: center; }

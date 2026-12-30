@@ -18,6 +18,12 @@ export interface ChatMessage {
   files: { name: string; text: string }[];
   /** Images the conversation had that the gateway no longer stores. */
   lostImages: number;
+  /** Files sent as they are, for the model to work on with code (a file job). Names and sizes only. */
+  sent?: { name: string; size: number }[];
+  /** Files the model made in a file job. */
+  outputs?: OutputFile[];
+  /** The model is running code on the files right now. */
+  working?: boolean;
   state: 'done' | 'streaming' | 'stopped' | 'error';
   error?: string;
   model?: string | null;
@@ -27,6 +33,16 @@ export interface ChatMessage {
    * `text` and `images` could make it look edited.
    */
   wire: WireMessage;
+}
+
+/** A file the model produced. Just made, it carries its bytes; loaded from history, the id it is stored under. */
+export interface OutputFile {
+  name: string;
+  type: string;
+  /** base64, while the file is only in memory */
+  data?: string;
+  /** id of the stored copy on the gateway (GET /v1/files/<id>) */
+  id?: string;
 }
 
 export interface ConversationMeta {

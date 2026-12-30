@@ -6,6 +6,7 @@ import { errorResponse } from './errors';
 import { costMicro, microToUsd } from './pricing';
 import { upstreamHeaders, upstreamUrl } from './providers';
 import { quotaFor } from './quota';
+import { CODE_EXECUTION_TOOL, deleteJobFiles, encode, fetchJobFile, JOB_API_VERSION, JOB_INSTRUCTIONS, MAX_JOB_ROUNDS, producedFileIds, takeJobFiles, uploadJobFile, type JobFile } from './sandbox';
 import { ReplyCollector, replyFromBody, type Reply } from './transcript';
 import type { Api, AppEnv, ModelRow, Provider } from './types';
 import { estimateTokens, StreamMeter, usageFromBody, ZERO_USAGE, type Usage } from './usage';
@@ -157,6 +158,18 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
   const translate = api === 'chat' && model.provider === 'anthropic';
   const wire: Api = translate ? 'messages' : api;
   const callerWantsUsage = body.stream_options?.include_usage === true;
+
+  // A file job: Claude works on the request's files with code, in Anthropic's
+  // sandbox, and the files it makes come back in the same response.
+  let jobFiles: JobFile[] | null = null;
+  if (body.tollgate_code_execution === true) {
+    if (!translate) return errorResponse(api, 400, 'invalid_request_error', 'Working on files with code is available for Claude models on /v1/chat/completions.');
+    if (body.stream !== true) return errorResponse(api, 400, 'invalid_request_error', 'A file job must be streamed.');
+    const taken = takeJobFiles(body);
+    if ('error' in taken) return errorResponse(api, 400, 'invalid_request_error', taken.error);
+    jobFiles = taken.files;
+  }
+
   let outgoing = body;
   if (translate) {
     const translated = toAnthropicRequest(body);
@@ -225,6 +238,133 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
 
   // Aborting this ends the vendor call, which is how a client's Stop reaches the model.
   const vendorCall = new AbortController();
+
+  if (jobFiles) {
+    const files = jobFiles;
+    // The response body. `cancel` runs as soon as the client goes away, which
+    // ends the vendor call at once instead of when the next piece is written.
+    let out!: ReadableStreamDefaultController<Uint8Array>;
+    let gone = false;
+    const readable = new ReadableStream<Uint8Array>({
+      start(controller) {
+        out = controller;
+      },
+      cancel() {
+        gone = true;
+        vendorCall.abort();
+      },
+    });
+    const chat = new ChatStream(callerWantsUsage, Math.floor(started / 1000), true);
+    const encoder = new TextEncoder();
+
+    c.executionCtx.waitUntil(
+      (async () => {
+        const uploaded: string[] = [];
+        const produced: string[] = [];
+        const total: Usage = { ...ZERO_USAGE };
+        const results: JobFile[] = [];
+        let complete = true;
+        let status = 200;
+        const send = async (bytes: Uint8Array) => {
+          if (gone || !bytes.length) return;
+          try {
+            out.enqueue(bytes);
+          } catch {
+            gone = true;
+            vendorCall.abort();
+          }
+        };
+        // While code runs there may be nothing to send for a long time. A keep-alive
+        // line every second keeps the connection open, and is also how a client
+        // that has left gets noticed (a write fails), so the vendor is stopped.
+        const keepAlive = setInterval(() => void send(encoder.encode(': keep-alive\n\n')), 1000);
+        const problem = (message: string) => send(encoder.encode(`data: ${JSON.stringify({ error: { message, type: 'api_error', param: null, code: 'api_error' } })}\n\n`));
+
+        try {
+          for (const file of files) uploaded.push(await uploadJobFile(c.env, file));
+          const request: Record<string, any> = {
+            ...outgoing,
+            stream: true,
+            tools: [CODE_EXECUTION_TOOL],
+            system: outgoing.system ? `${outgoing.system}\n\n${JOB_INSTRUCTIONS}` : JOB_INSTRUCTIONS,
+            messages: [...outgoing.messages],
+          };
+          const ask = request.messages.at(-1);
+          request.messages[request.messages.length - 1] = { ...ask, content: [...ask.content, ...uploaded.map((id) => ({ type: 'container_upload', file_id: id }))] };
+          const headers = upstreamHeaders(c.env, 'anthropic', c.req.raw.headers);
+          headers.set('anthropic-version', JOB_API_VERSION);
+
+          for (let round = 0; round < MAX_JOB_ROUNDS && !gone; round++) {
+            const upstream = await fetch(upstreamUrl(c.env, 'anthropic', 'messages'), { method: 'POST', signal: vendorCall.signal, headers, body: JSON.stringify(request) });
+            if (!upstream.ok || !upstream.body) {
+              status = upstream.status;
+              await send(encoder.encode(`data: ${fromAnthropicError(await upstream.text())}\n\n`));
+              break;
+            }
+            // Keep what this call returned: a paused turn is continued by sending it back.
+            const blocks = new ReplyCollector('messages');
+            let stop: string | null = null;
+            const meter = new StreamMeter('messages', (event) => {
+              blocks.event(event);
+              const container = event.message?.container?.id ?? event.delta?.container?.id ?? event.container?.id;
+              if (typeof container === 'string') request.container = container;
+              if (event.type === 'message_delta' && event.delta?.stop_reason) stop = event.delta.stop_reason;
+              if (event.type === 'content_block_start') produced.push(...producedFileIds(event.content_block));
+            });
+            const reader = upstream.body.getReader();
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              meter.push(value);
+              await send(chat.push(value));
+              if (gone) break;
+            }
+            const used = meter.result();
+            total.input += used.usage.input;
+            total.output += used.usage.output;
+            total.cacheRead += used.usage.cacheRead;
+            total.cacheWrite += used.usage.cacheWrite;
+            complete &&= used.complete;
+            if (stop !== 'pause_turn') break;
+            request.messages = [...request.messages, { role: 'assistant', content: blocks.result()?.message.content ?? [] }];
+          }
+
+          if (!gone && status === 200) {
+            for (const id of new Set(produced)) {
+              const file = await fetchJobFile(c.env, id);
+              if (file) results.push(file);
+            }
+            if (results.length) await send(chat.custom({ files: results.map((f) => ({ name: f.name, type: f.type, data: encode(f.bytes) })) }));
+          }
+        } catch (e) {
+          if (!gone && !vendorCall.signal.aborted) {
+            console.error('file job failed', requestId, e);
+            status = 502;
+            await problem('The files could not be processed. Please try again.');
+          }
+          complete = false;
+        } finally {
+          clearInterval(keepAlive);
+          await send(chat.end());
+          // Nothing is left at the vendor: inputs and outputs go, whatever happened above.
+          await deleteJobFiles(c.env, [...uploaded, ...produced]);
+          const reply = conversationId !== null ? chat.reply() : null;
+          if (reply && results.length) reply.outputs = results;
+          await finish(status, total, complete && !gone, reply).catch((e) => console.error('settle failed', requestId, e));
+          try {
+            out.close();
+          } catch {
+            // already closed by the client leaving
+          }
+        }
+      })(),
+    );
+
+    const headers = new Headers({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-tollgate-request-id': requestId });
+    if (conversationId !== null) headers.set(CONVERSATION_HEADER, conversationId);
+    return new Response(readable, { headers });
+  }
+
   let upstream: Response;
   try {
     upstream = await fetch(upstreamUrl(c.env, model.provider, wire), {

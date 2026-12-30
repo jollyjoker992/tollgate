@@ -208,6 +208,16 @@ const en = {
   shortcutNewLine: 'Start a new line',
   shortcutStop: 'Stop a reply',
   shortcutNewChat: 'Start a new chat',
+
+  // ---- working on files with code ----
+  workOnFiles: 'Work on files',
+  workOnFilesHint: 'The AI opens these files with code and can give you new files back. They are sent to the AI provider as they are, and deleted there when the job ends.',
+  workingOnFiles: 'Working on your files…',
+  download: (name: string) => `Download ${name}`,
+  needsClaude: (name: string) => `${name} can only be worked on as a file, which needs a Claude model. Choose a Claude model, then attach it again.`,
+  jobTooBig: 'Together these files are too large to work on (the limit is 12 MB).',
+  fileGone: 'That file is no longer stored.',
+  attachAgain: 'The files for that message are no longer here. They are sent once and not kept. Attach them again in a new message.',
 };
 
 export type Strings = typeof en;
@@ -407,6 +417,16 @@ const vi: Strings = {
   shortcutNewLine: 'Xuống dòng',
   shortcutStop: 'Dừng câu trả lời',
   shortcutNewChat: 'Bắt đầu cuộc trò chuyện mới',
+
+  // ---- xử lý tệp bằng mã lệnh ----
+  workOnFiles: 'Xử lý tệp',
+  workOnFilesHint: 'AI sẽ mở các tệp này bằng mã lệnh và có thể trả lại cho bạn tệp mới. Tệp được gửi nguyên bản đến nhà cung cấp AI và bị xóa tại đó khi xong việc.',
+  workingOnFiles: 'Đang xử lý tệp của bạn…',
+  download: (name) => `Tải ${name} về`,
+  needsClaude: (name) => `${name} chỉ xử lý được ở dạng tệp, và việc đó cần mô hình Claude. Hãy chọn một mô hình Claude rồi đính kèm lại.`,
+  jobTooBig: 'Tổng dung lượng các tệp này quá lớn để xử lý (giới hạn là 12 MB).',
+  fileGone: 'Tệp đó không còn được lưu.',
+  attachAgain: 'Các tệp của tin nhắn đó không còn ở đây. Tệp chỉ được gửi một lần và không được giữ lại. Hãy đính kèm lại trong tin nhắn mới.',
 };
 
 export const DICTIONARIES: Record<Language, Strings> = { vi, en };

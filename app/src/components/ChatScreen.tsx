@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEve
 import type { DocFile } from '../lib/documents';
 import { useStrings } from '../lib/i18n';
 import { rememberSidebar, sidebarOpen } from '../lib/storage';
-import type { Session } from '../lib/types';
+import { api } from '../lib/api';
+import type { OutputFile, Session } from '../lib/types';
 import { useChat } from '../useChat';
 import { Composer, type ComposerHandle } from './Composer';
 import { ChevronIcon, CloseIcon, CodeIcon, DownIcon, IdeaIcon, MailIcon, PlanIcon, PlusIcon, SidebarIcon } from './Icons';
@@ -112,10 +113,29 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
     setAway(false);
   }, [activeId]);
 
-  const send = (text: string, images: string[], files: DocFile[]) => {
+  const send = (text: string, images: string[], files: DocFile[], job: File[] | null) => {
     following.current = true;
-    chat.send(text, images, files);
+    chat.send(text, images, files, job);
   };
+
+  /** Saves a file the model produced to the user's device. */
+  const download = useCallback(
+    async (file: OutputFile) => {
+      try {
+        const bytes = file.data ? Uint8Array.from(atob(file.data), (ch) => ch.charCodeAt(0)) : file.id ? await api.file(session, file.id) : null;
+        if (!bytes) return chat.setNotice(t.fileGone);
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: file.type || 'application/octet-stream' }));
+        link.download = file.name;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+      } catch (e) {
+        chat.setNotice(e instanceof Error && e.message ? e.message : t.somethingWrong);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session, t],
+  );
 
   // ---- keyboard ----
   useEffect(() => {
@@ -211,7 +231,7 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
             <div className="thread">
               {chat.opening && <p className="loading">{t.loadingConversation}</p>}
               {messages.map((m) => (
-                <MessageView key={m.key} message={m} isLast={m.key === lastKey} busy={busy} onRetry={chat.retry} onEdit={chat.edit} onZoom={setZoom} onOpenFile={setViewing} />
+                <MessageView key={m.key} message={m} isLast={m.key === lastKey} busy={busy} onRetry={chat.retry} onEdit={chat.edit} onZoom={setZoom} onOpenFile={setViewing} onDownload={download} />
               ))}
             </div>
           </div>
@@ -227,7 +247,7 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
               <button type="button" className="ghost" onClick={chat.dismissNotice} aria-label={t.dismiss}><CloseIcon /></button>
             </div>
           )}
-          <Composer ref={composer} model={chat.model} busy={busy} disabled={chat.opening} onSend={send} onStop={stop} onProblem={chat.setNotice} />
+          <Composer ref={composer} model={chat.model} canWorkOnFiles={chat.model.startsWith('anthropic/')} busy={busy} disabled={chat.opening} onSend={send} onStop={stop} onProblem={chat.setNotice} />
         </div>
 
         {empty && (

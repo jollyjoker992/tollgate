@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
-import { MAX_DOCS, MAX_TOTAL_DOC_CHARS, readDocument, type DocFile } from '../lib/documents';
+import { assertAttachable, isSpreadsheet, MAX_DOCS, MAX_TOTAL_DOC_CHARS, readDocument, worthWorkingOn, type DocFile } from '../lib/documents';
 import { strings, useStrings, type Strings } from '../lib/i18n';
 import { MAX_IMAGES, prepareImage } from '../lib/images';
 import { isSendKey, useSettings } from '../lib/settings';
-import { AttachIcon, CloseIcon, FileIcon, SendIcon, StopIcon } from './Icons';
+import { AttachIcon, CloseIcon, CodeIcon, FileIcon, SendIcon, StopIcon } from './Icons';
 
 export interface ComposerHandle {
   focus: () => void;
@@ -15,12 +15,25 @@ interface Props {
   ref: Ref<ComposerHandle>;
   /** The chosen model; nothing can be sent without one. */
   model: string;
+  /** Whether the chosen model can work on files with code (a file job). */
+  canWorkOnFiles: boolean;
   busy: boolean;
   disabled: boolean;
-  onSend: (text: string, images: string[], files: DocFile[]) => void;
+  /** `job` is set when the documents go as real files to be worked on; `files` is then empty. */
+  onSend: (text: string, images: string[], files: DocFile[], job: File[] | null) => void;
   onStop: () => void;
   onProblem: (message: string) => void;
 }
+
+/** An attached document: the file itself, and its text if that could be read. */
+interface Doc {
+  name: string;
+  text: string | null;
+  file: File;
+}
+
+/** Files for a job travel inside the request, base64-encoded; this keeps the request within the gateway's limit. */
+const MAX_JOB_BYTES = 12 * 1024 * 1024;
 
 /** Bitmap images go to the model as images. SVG is text, so it is read like any other text file. */
 const isPicture = (file: File): boolean => file.type.startsWith('image/') && file.type !== 'image/svg+xml';
@@ -29,19 +42,28 @@ export const sizeOf = (text: string, t: Strings): string => {
   const kb = text.length / 1024;
   return kb < 1 ? t.characters(text.length) : kb < 100 ? `${kb.toFixed(1)} KB` : `${Math.round(kb)} KB`;
 };
+export const bytesOf = (n: number): string => (n < 1024 ? `${n} B` : n < 1_048_576 ? `${(n / 1024).toFixed(n < 102_400 ? 1 : 0)} KB` : `${(n / 1_048_576).toFixed(1)} MB`);
 
-export function Composer({ ref, model, busy, disabled, onSend, onStop, onProblem }: Props) {
+export function Composer({ ref, model, canWorkOnFiles, busy, disabled, onSend, onStop, onProblem }: Props) {
   const t = useStrings();
   const { sendKey } = useSettings();
   const [text, setText] = useState('');
   const [images, setImages] = useState<string[]>([]);
-  const [docs, setDocs] = useState<DocFile[]>([]);
+  const [docs, setDocs] = useState<Doc[]>([]);
   const [reading, setReading] = useState(0);
+  /** The user's own choice for "work on files"; null follows the default for what is attached. */
+  const [chosen, setChosen] = useState<boolean | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   // What is attached right now, for limits checked while several files are still being read.
-  const held = useRef({ images: 0, docs: 0, chars: 0 });
-  held.current = { images: images.length, docs: docs.length, chars: docs.reduce((sum, d) => sum + d.text.length, 0) };
+  const held = useRef({ images: 0, docs: 0, chars: 0, canWork: canWorkOnFiles });
+  held.current = { images: images.length, docs: docs.length, chars: docs.reduce((sum, d) => sum + (d.text?.length ?? 0), 0), canWork: canWorkOnFiles };
+
+  // Some files can only be worked on as files (too long to read, or not text at all).
+  const mustWork = docs.some((d) => d.text === null);
+  const work = docs.length > 0 && canWorkOnFiles && (mustWork || (chosen ?? docs.some((d) => isSpreadsheet(d.name))));
+  const stuck = mustWork && !canWorkOnFiles; // such a file is attached, but the model was changed to one that cannot
+  const tooBig = work && docs.reduce((sum, d) => sum + d.file.size, 0) > MAX_JOB_BYTES;
 
   // Grow with the text, up to a limit set in CSS.
   useEffect(() => {
@@ -63,16 +85,23 @@ export function Composer({ ref, model, busy, disabled, onSend, onStop, onProblem
             const url = await prepareImage(file);
             held.current.images++;
             setImages((current) => [...current, url]);
-          } else {
-            if (held.current.docs >= MAX_DOCS) throw new Error(t.tooManyFiles(MAX_DOCS));
-            const doc = await readDocument(file);
-            if (held.current.chars + doc.text.length > MAX_TOTAL_DOC_CHARS) {
-              throw new Error(t.wouldBeTooLong(doc.name));
-            }
-            held.current.docs++;
-            held.current.chars += doc.text.length;
-            setDocs((current) => [...current, doc]);
+            continue;
           }
+          if (held.current.docs >= MAX_DOCS) throw new Error(t.tooManyFiles(MAX_DOCS));
+          await assertAttachable(file); // programs and the like are refused whatever the model
+          let read: string | null;
+          try {
+            read = (await readDocument(file)).text;
+            if (held.current.chars + read.length > MAX_TOTAL_DOC_CHARS) read = null;
+          } catch (e) {
+            // Not readable as text (too long, or a kind with no text). It can still be worked on as a file.
+            if (!held.current.canWork || !worthWorkingOn(file.name)) throw e;
+            read = null;
+          }
+          if (read === null && !held.current.canWork) throw new Error(t.needsClaude(file.name));
+          held.current.docs++;
+          held.current.chars += read?.length ?? 0;
+          setDocs((current) => [...current, { name: file.name || t.thatFile, text: read, file }]);
         } catch (e) {
           problems.push(e instanceof Error && e.message ? e.message : t.couldNotAttach(file.name || t.thatFile));
         } finally {
@@ -93,13 +122,17 @@ export function Composer({ ref, model, busy, disabled, onSend, onStop, onProblem
     addFiles,
   }), [addFiles]);
 
-  const ready = !busy && !disabled && reading === 0 && Boolean(model) && (text.trim().length > 0 || images.length > 0 || docs.length > 0);
+  const ready = !busy && !disabled && reading === 0 && Boolean(model) && !stuck && !tooBig && (text.trim().length > 0 || images.length > 0 || docs.length > 0);
   const submit = () => {
+    if (stuck) return onProblem(t.needsClaude(docs.find((d) => d.text === null)!.name));
+    if (tooBig) return onProblem(t.jobTooBig);
     if (!ready) return;
-    onSend(text.trim(), images, docs);
+    if (work) onSend(text.trim(), images, [], docs.map((d) => d.file));
+    else onSend(text.trim(), images, docs.map((d) => ({ name: d.name, text: d.text! })), null);
     setText('');
     setImages([]);
     setDocs([]);
+    setChosen(null);
   };
 
   return (
@@ -116,13 +149,14 @@ export function Composer({ ref, model, busy, disabled, onSend, onStop, onProblem
             <div className="attachment doc" key={`d${i}`}>
               <FileIcon />
               <span className="doc-name" title={doc.name}>{doc.name}</span>
-              <span className="doc-size">{sizeOf(doc.text, t)}</span>
+              <span className="doc-size">{work || doc.text === null ? bytesOf(doc.file.size) : sizeOf(doc.text, t)}</span>
               <button type="button" aria-label={t.remove(doc.name)} onClick={() => setDocs((current) => current.filter((_, j) => j !== i))}><CloseIcon /></button>
             </div>
           ))}
           {reading > 0 && <div className="attachment doc reading" role="status">{t.reading(reading)}</div>}
         </div>
       )}
+      {work && <p className="work-hint" role="note">{t.workOnFilesHint}</p>}
       <textarea
         ref={area}
         value={text}
@@ -149,6 +183,11 @@ export function Composer({ ref, model, busy, disabled, onSend, onStop, onProblem
       <div className="composer-bar">
         <input ref={picker} type="file" multiple hidden onChange={(e) => { void addFiles([...(e.target.files ?? [])]); e.target.value = ''; }} />
         <button type="button" className="pill" onClick={() => picker.current?.click()} aria-label={t.attachFiles} title={t.attachFiles}><AttachIcon /><span>{t.attach}</span></button>
+        {docs.length > 0 && canWorkOnFiles && (
+          <button type="button" className={`pill toggle${work ? ' on' : ''}`} data-action="work-on-files" aria-pressed={work} disabled={mustWork} title={t.workOnFilesHint} onClick={() => setChosen(!work)}>
+            <CodeIcon /><span>{t.workOnFiles}</span>
+          </button>
+        )}
         <span className="spacer" />
         {busy ? (
           <button type="button" className="pill send" onClick={onStop} data-action="stop" aria-label={t.stop} title={t.stopHint}><StopIcon /><span>{t.stop}</span></button>

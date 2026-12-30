@@ -85,6 +85,15 @@ export const api = {
   rename: (s: Session, id: string, title: string) =>
     json<unknown>(s, `/v1/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   remove: (s: Session, id: string) => json<unknown>(s, `/v1/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /** The bytes of a stored file, or null if the gateway no longer has it. */
+  file: async (s: Session, id: string): Promise<Uint8Array | null> => {
+    try {
+      return new Uint8Array(await (await request(s, `/v1/files/${encodeURIComponent(id)}`)).arrayBuffer());
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return null;
+      throw e;
+    }
+  },
 };
 
 export interface ChatRequest {
@@ -94,6 +103,12 @@ export interface ChatRequest {
   signal: AbortSignal;
   onText: (chunk: string) => void;
   onImage: (url: string) => void;
+  /** A file job: the last message carries real files, for the model to work on with code. */
+  codeExecution?: boolean;
+  /** The model started running code. */
+  onWorking?: () => void;
+  /** Files the model made, delivered once at the end. */
+  onFiles?: (files: { name: string; type: string; data: string }[]) => void;
 }
 
 /** Sends the conversation and streams the reply. Resolves when the reply is complete. */
@@ -102,7 +117,7 @@ export async function streamChat(session: Session, req: ChatRequest): Promise<vo
     method: 'POST',
     signal: req.signal,
     headers: { [CONVERSATION_HEADER]: req.conversationId },
-    body: JSON.stringify({ model: req.model, messages: req.messages, stream: true }),
+    body: JSON.stringify({ model: req.model, messages: req.messages, stream: true, ...(req.codeExecution ? { tollgate_code_execution: true } : {}) }),
   });
   if (!res.body) throw new ApiError(0, strings().emptyReply);
 
@@ -112,6 +127,8 @@ export async function streamChat(session: Session, req: ChatRequest): Promise<vo
     }
     const delta = event?.choices?.[0]?.delta;
     if (typeof delta?.content === 'string' && delta.content) req.onText(delta.content);
+    if (delta?.tollgate_status === 'working') req.onWorking?.();
+    if (Array.isArray(delta?.files)) req.onFiles?.(delta.files.filter((f: any) => typeof f?.name === 'string' && typeof f?.data === 'string'));
     if (Array.isArray(delta?.images)) {
       for (const image of delta.images) if (typeof image?.image_url?.url === 'string') req.onImage(image.image_url.url);
     }

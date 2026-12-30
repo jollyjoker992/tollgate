@@ -41,12 +41,13 @@ describe('toAnthropicRequest', () => {
     ]);
   });
 
-  it('carries over the output limit, sampling settings and stop sequences', () => {
+  it('carries over the output limit and stop sequences, and drops sampling settings', () => {
     expect(ok({ model: 'm', messages: [user('x')], max_completion_tokens: 500, max_tokens: 900 }).max_tokens).toBe(500);
     expect(ok({ model: 'm', messages: [user('x')], max_tokens: 900 }).max_tokens).toBe(900);
     const body = ok({ model: 'm', messages: [user('x')], temperature: 1.7, top_p: 0.9, stop: ['END', ' ', 'STOP'], stream: true, stream_options: { include_usage: true }, response_format: { type: 'text' } });
-    expect(body).toMatchObject({ temperature: 1, top_p: 0.9, stop_sequences: ['END', 'STOP'], stream: true });
-    expect(body).not.toHaveProperty('stream_options');
+    expect(body).toMatchObject({ stop_sequences: ['END', 'STOP'], stream: true });
+    // Current Claude models reject sampling settings other than their defaults, so none are sent.
+    for (const dropped of ['temperature', 'top_p', 'stream_options', 'response_format']) expect(body).not.toHaveProperty(dropped);
     expect(ok({ model: 'm', messages: [user('x')], stop: 'END' }).stop_sequences).toEqual(['END']);
   });
 

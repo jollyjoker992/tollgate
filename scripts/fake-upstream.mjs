@@ -13,17 +13,93 @@ export function startFakeUpstream(port) {
   /** Paths of slow streams the caller hung up on before they finished. */
   const cutOff = [];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  /** The text of the last message, whether its content is a string or a list of parts. */
-  const lastText = (body) => {
-    const c = body.messages?.at(-1)?.content;
+  const lastTextOf = (message) => {
+    const c = message?.content;
     return typeof c === 'string' ? c : Array.isArray(c) ? c.filter((p) => p?.type === 'text').map((p) => p.text).join('') : '';
   };
+  /** The text of the last message, whether its content is a string or a list of parts. */
+  const lastText = (body) => lastTextOf(body.messages?.at(-1));
+
+  /** The fake Files API: id -> { filename, bytes, expires, generated, deleted }. */
+  const files = new Map();
+  let fileCount = 0;
 
   const server = http.createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
-    const body = raw ? JSON.parse(raw) : {};
-    seen.push({ path: req.url, headers: req.headers, body });
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBytes = Buffer.concat(chunks);
+    const isJson = (req.headers['content-type'] ?? '').includes('application/json');
+    const body = isJson && rawBytes.length ? JSON.parse(rawBytes.toString()) : {};
+    seen.push({ path: req.url, method: req.method, headers: req.headers, body });
+
+    // ---- Files API ----
+    if (req.url === '/v1/files' && req.method === 'POST') {
+      const text = rawBytes.toString('latin1');
+      const filename = /name="file"; filename="([^"]*)"/.exec(text)?.[1] ?? 'unnamed';
+      const expires = Number(/name="expires_in_seconds"\r\n\r\n(\d+)/.exec(text)?.[1] ?? 0);
+      const start = text.indexOf('\r\n\r\n', text.indexOf('name="file"')) + 4;
+      const bytes = rawBytes.subarray(start, text.indexOf('\r\n--', start));
+      const id = `file_up_${++fileCount}`;
+      files.set(id, { filename, bytes, expires, generated: false, deleted: false });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id, type: 'file', filename, downloadable: false }));
+    }
+    const fileRoute = /^\/v1\/files\/([^/]+)(\/content)?$/.exec(req.url);
+    if (fileRoute) {
+      const file = files.get(fileRoute[1]);
+      const missing = () => { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"type":"error","error":{"type":"not_found_error","message":"File not found."}}'); };
+      if (!file || file.deleted) return missing();
+      if (req.method === 'DELETE') { file.deleted = true; res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{}'); }
+      if (fileRoute[2]) {
+        if (!file.generated) { res.writeHead(400); return res.end('{"type":"error","error":{"type":"invalid_request_error","message":"not downloadable"}}'); }
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        return res.end(file.bytes);
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: fileRoute[1], filename: file.filename, mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', downloadable: file.generated }));
+    }
+
+    // ---- a code-execution job: "merges" the uploaded files into one ----
+    if (req.url === '/v1/messages' && body.tools?.some((t) => t.name === 'code_execution')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      let finished = false;
+      res.on('close', () => { if (!finished) cutOff.push('job'); });
+      const send = (e) => res.write(`data: ${JSON.stringify(e)}\n\n`);
+      const resumed = body.messages.at(-1).role === 'assistant';
+      const inputs = body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((b) => b.type === 'container_upload').map((b) => b.file_id);
+      const asked = body.messages.filter((m) => m.role === 'user').map(lastTextOf);
+      const run = async () => {
+        send({ type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 'srvtoolu_1', name: 'bash_code_execution' } });
+        send({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command": "python merge.py"}' } });
+        send({ type: 'content_block_stop', index: 0 });
+        if (asked.includes('slow job')) await sleep(6000);
+        const out = `file_out_${++fileCount}`;
+        const parts = inputs.map((id) => files.get(id)).filter((f) => f && !f.deleted);
+        files.set(out, { filename: 'merged.xlsx', bytes: Buffer.concat([Buffer.from(`MERGED ${parts.map((f) => f.filename).join('+')}:`), ...parts.map((f) => f.bytes)]), generated: true, deleted: false });
+        send({ type: 'content_block_start', index: 1, content_block: { type: 'bash_code_execution_tool_result', tool_use_id: 'srvtoolu_1', content: { type: 'bash_code_execution_result', stdout: 'merged.xlsx', stderr: '', return_code: 0, content: [{ file_id: out }] } } });
+        send({ type: 'content_block_stop', index: 1 });
+      };
+      send({ type: 'message_start', message: { id: resumed ? 'msg_job_2' : 'msg_job', model: 'claude-test-0001', container: { id: 'container_1' }, usage: { input_tokens: USAGE.input, output_tokens: 1 } } });
+      if (asked.includes('long job') && !resumed) {
+        // A long turn: the API pauses it; the caller must send it back to continue.
+        send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+        send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Working. ' } });
+        send({ type: 'content_block_stop', index: 0 });
+        send({ type: 'message_delta', delta: { stop_reason: 'pause_turn' }, usage: { output_tokens: USAGE.output } });
+      } else {
+        await run();
+        if (!res.destroyed) {
+          send({ type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } });
+          send({ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: `Merged ${inputs.length} files.` } });
+          send({ type: 'content_block_stop', index: 2 });
+          send({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: USAGE.output } });
+        }
+      }
+      if (res.destroyed) return;
+      send({ type: 'message_stop' });
+      finished = true;
+      return res.end();
+    }
 
     const sse = (events) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -106,5 +182,5 @@ export function startFakeUpstream(port) {
     json(404, { error: 'fake upstream: no such route' });
   });
 
-  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve({ server, seen, cutOff })));
+  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve({ server, seen, cutOff, files })));
 }

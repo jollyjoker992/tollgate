@@ -4,8 +4,10 @@
  * of its own, but describes it as meant for testing and comparison, not
  * production; the Messages API is the supported route.
  *
- * Covered: text, images, PDFs, system messages, sampling settings, stop
- * sequences and streaming. Tool use is not translated: use /v1/messages.
+ * Covered: text, images, PDFs, system messages, stop sequences and streaming.
+ * Sampling settings (temperature, top_p) are dropped: current Claude models
+ * accept only their defaults and reject the request otherwise. Tool use is
+ * not translated: use /v1/messages.
  */
 import type { Reply } from './transcript';
 
@@ -90,9 +92,6 @@ export function toAnthropicRequest(body: Record<string, any>): Translated {
   };
   if (system.length) out.system = system.join('\n\n');
   if (body.stream === true) out.stream = true;
-  // OpenAI's temperature runs to 2; Anthropic's to 1.
-  if (typeof body.temperature === 'number') out.temperature = Math.min(1, Math.max(0, body.temperature));
-  if (typeof body.top_p === 'number') out.top_p = body.top_p;
   const stops = (Array.isArray(body.stop) ? body.stop : [body.stop]).filter((s: unknown) => typeof s === 'string' && s.trim());
   if (stops.length) out.stop_sequences = stops;
   return { ok: true, body: out };
@@ -157,7 +156,16 @@ export class ChatStream {
   private usage: Record<string, any> = {};
   private closed = false;
 
-  constructor(private includeUsage: boolean, private created: number) {}
+  /**
+   * `manual`: for a job that spans several upstream calls. The end of one
+   * call does not end the stream; the caller ends it with `end()`.
+   */
+  constructor(private includeUsage: boolean, private created: number, private manual = false) {}
+
+  /** A chunk carrying something of the gateway's own (a progress note, produced files). */
+  custom(delta: Record<string, any>): Uint8Array {
+    return this.encoder.encode(this.closed ? '' : this.chunk(delta, null));
+  }
 
   push(bytes: Uint8Array): Uint8Array {
     this.buffer += this.decoder.decode(bytes, { stream: true });
@@ -206,11 +214,16 @@ export class ChatStream {
   private event(e: any): string {
     if (this.closed) return '';
     switch (e?.type) {
-      case 'message_start':
-        this.id = String(e.message?.id ?? '');
-        this.model = String(e.message?.model ?? '');
+      case 'message_start': {
+        const first = !this.id;
+        this.id ||= String(e.message?.id ?? '');
+        this.model ||= String(e.message?.model ?? '');
         this.usage = { ...(e.message?.usage ?? {}) };
-        return this.chunk({ role: 'assistant', content: '' }, null);
+        return first ? this.chunk({ role: 'assistant', content: '' }, null) : '';
+      }
+      case 'content_block_start':
+        // Claude started running code: let the client show that work is under way.
+        return this.manual && e.content_block?.type === 'server_tool_use' ? this.chunk({ tollgate_status: 'working' }, null) : '';
       case 'content_block_delta':
         if (e.delta?.type === 'text_delta' && typeof e.delta.text === 'string' && e.delta.text) {
           this.text += e.delta.text;
@@ -222,7 +235,7 @@ export class ChatStream {
         Object.assign(this.usage, e.usage ?? {});
         return '';
       case 'message_stop':
-        return this.close();
+        return this.manual ? '' : this.close();
       case 'error': {
         const message = typeof e.error?.message === 'string' ? e.error.message : 'The model stopped with an error.';
         const type = typeof e.error?.type === 'string' ? e.error.type : 'api_error';
