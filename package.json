@@ -4,13 +4,15 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Multi-vendor LLM gateway on Cloudflare Workers: per-user keys, budgets, model allowlists and usage metering.",
+  "description": "A multi-vendor LLM gateway on Cloudflare Workers, with its chat app (parley) and admin page.",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "build": "node scripts/build-site.mjs",
+    "dev": "npm run build && wrangler dev",
+    "dev:app": "npm run dev -w app",
+    "deploy": "npm run build && wrangler deploy",
     "types": "wrangler types",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "typecheck": "tsc --noEmit && npm run typecheck -w app",
+    "test": "vitest run --dir test && npm test -w app",
     "smoke": "node scripts/smoke.mjs",
     "db:migrate:local": "wrangler d1 migrations apply tollgate --local",
     "db:migrate:remote": "wrangler d1 migrations apply tollgate --remote"
@@ -22,5 +24,8 @@
     "typescript": "^7.1.2",
     "vitest": "^5.1.2",
     "wrangler": "^4.177.0"
-  }
+  },
+  "workspaces": [
+    "app"
+  ]
 }

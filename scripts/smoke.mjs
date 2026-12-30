@@ -18,6 +18,8 @@ const base = `http://127.0.0.1:${GATEWAY_PORT}`;
 const fake = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
 rmSync(STATE, { recursive: true, force: true });
+// The Worker serves the built site, so build it first.
+execFileSync('node', ['scripts/build-site.mjs'], { stdio: 'ignore' });
 execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tollgate', '--local', '--persist-to', STATE], {
   stdio: 'ignore',
   env: { ...process.env, CI: '1' },
@@ -78,7 +80,7 @@ const spent = async (key, expected) => {
 
 try {
   for (let i = 0; ; i++) {
-    try { if ((await fetch(base + '/')).ok) break; } catch {}
+    try { if ((await fetch(base + '/healthz')).ok) break; } catch {}
     if (i > 150) throw new Error('wrangler dev did not start');
     await sleep(200);
   }
@@ -683,6 +685,13 @@ try {
     const html = await page.text();
     assert.doesNotMatch(html, /<script(?![^>]*\ssrc=)/, 'no inline scripts');
     for (const asset of ['app.js', 'style.css']) assert.equal((await fetch(`${base}/admin/${asset}`)).status, 200);
+    // The chat app is served at the root, with its own policy; the two do not mix.
+    const home = await fetch(`${base}/`);
+    assert.equal(home.status, 200);
+    assert.match(await home.text(), /<title>parley<\/title>/);
+    assert.match(home.headers.get('content-security-policy'), /worker-src 'self'/);
+    assert.doesNotMatch(csp, /worker-src/);
+    assert.equal((await fetch(`${base}/healthz`)).status, 200);
     // The page being public does not open the API behind it.
     assert.equal((await fetch(`${base}/admin/users`)).status, 401);
   });

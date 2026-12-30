@@ -14,7 +14,8 @@ export { QuotaDO } from './quota';
 
 const app = new Hono<AppEnv>();
 
-app.get('/', (c) => c.json({ name: 'tollgate', ok: true }));
+// The chat app is served at /, so the health check has its own path.
+app.get('/healthz', (c) => c.json({ name: 'tollgate', ok: true }));
 
 // Callers authenticate with a key, never cookies, so any origin may call
 // (a desktop app's web view sends requests from its own origin).

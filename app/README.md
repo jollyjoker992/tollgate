@@ -1,8 +1,9 @@
 # parley
 
-A minimal chat app for a [tollgate](../tollgate) LLM gateway: one web codebase
-that is the website and, later, the desktop app. It has no backend of its own.
-Conversations, files, models and budgets all come from the gateway.
+The chat app for the [tollgate](../README.md) gateway, kept in the same
+repository and served by the same Worker at `/`. One web codebase that is the
+website and, later, the desktop app. It has no backend of its own:
+conversations, files, models and budgets all come from the gateway.
 
 > [!NOTE]
 > parley is independent software, not affiliated with any AI vendor. Whoever
@@ -100,24 +101,20 @@ word for word.
 
 ## Run it
 
+From the repository root (see the root README for the gateway's setup):
+
 ```sh
 npm install
-cp .env.example .env.local     # set VITE_GATEWAY_URL to your tollgate URL
-npm run dev                    # http://localhost:5173
+npm run dev        # the whole site on http://localhost:8787
+npm run dev:app    # optional: this app alone with live reload, on :5173
 ```
 
-Sign in with a tollgate key (`tg_…`), issued from the gateway's admin page.
+Sign in with a tollgate key (`tg_…`), issued from the admin page at `/admin/`.
 
 ```sh
-npm test            # unit tests
-npm run typecheck
-npm run build       # production build in dist/
-```
-
-Deploy to Cloudflare as static files:
-
-```sh
-npm run build && npx wrangler deploy
+npm test -w app          # this app's unit tests
+npm run typecheck -w app
+npm run deploy           # builds the site and deploys the Worker that serves it
 ```
 
 ## How it talks to the gateway

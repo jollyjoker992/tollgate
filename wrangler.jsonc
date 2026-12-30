@@ -5,8 +5,9 @@
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },
 
-  // The admin web page, served at /admin/. Everything else reaches the Worker.
-  "assets": { "directory": "./public" },
+  // The site, built by `npm run build`: the chat app at /, the admin page at
+  // /admin/. Everything else (/v1/*, /admin/* API calls) reaches the Worker.
+  "assets": { "directory": "./dist" },
 
   "d1_databases": [
     {

@@ -1,8 +1,17 @@
 # tollgate
 
-A multi-vendor LLM gateway on Cloudflare Workers. It holds the vendor API keys
-and gives each person their own key with a monthly budget, a model allowlist,
-a rate limit and an output cap. Every request is metered and logged.
+A multi-vendor LLM gateway on Cloudflare Workers, with its chat app. It holds
+the vendor API keys and gives each person their own key with a monthly budget,
+a model allowlist, a rate limit and an output cap. Every request is metered
+and logged.
+
+One deployment serves three things at one address:
+
+| Path | What |
+|---|---|
+| `/` | **parley**, the chat app ([app/](app/README.md)) |
+| `/admin/` | the admin page |
+| `/v1/*`, `/admin/*` | the gateway and admin APIs |
 
 ```
 client (SDK, agent, desktop app)
@@ -240,10 +249,14 @@ User fields: `name`, `email`, `status` (`active`/`disabled`), `monthly_budget_us
 ## Setup
 
 ```sh
-npm install
-cp .dev.vars.example .dev.vars          # fill in for local dev
-npm run db:migrate:local && npm run dev
+npm install                              # installs the gateway and the app
+cp .dev.vars.example .dev.vars           # fill in for local dev
+npm run db:migrate:local && npm run dev  # builds the site, then serves everything on :8787
 ```
+
+`npm run build` assembles the site in `dist/`: the app at the root and the
+admin page under `/admin/`. To work on the app with live reload, run
+`npm run dev:app` beside `npm run dev` (see `app/.env.example`).
 
 Deploy:
 
@@ -280,7 +293,7 @@ MIT. See [LICENSE](LICENSE).
 ## Tests
 
 ```sh
-npm test          # unit tests: usage parsing, pricing, quota rules
+npm test          # unit tests, gateway and app
 npm run smoke     # end to end: the real Worker locally against a fake vendor
-npm run typecheck
+npm run typecheck # gateway and app
 ```

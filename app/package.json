@@ -4,10 +4,10 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "A minimal chat app for a tollgate LLM gateway. One web codebase for the website and the desktop app.",
+  "description": "parley: the chat app for the tollgate gateway.",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
