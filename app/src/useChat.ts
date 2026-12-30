@@ -36,7 +36,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
 
   // The latest values, for callbacks that outlive the render they were made in.
   const live = useRef({
-    messages, activeId, model, busy, models,
+    messages, activeId, model, busy, models, conversations,
     abort: null as AbortController | null,
     opens: 0,
     /** The model used by "Create image"; empty if the user has none. */
@@ -49,7 +49,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
      */
     system: null as WireMessage | null,
   });
-  Object.assign(live.current, { messages, activeId, model, busy, models });
+  Object.assign(live.current, { messages, activeId, model, busy, models, conversations });
 
   /** The model a new chat starts with: the chosen default if there is one and it is still available. */
   const startingModel = (available: Model[]): string => {
@@ -217,6 +217,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       const abort = new AbortController();
       live.current.abort = abort;
 
+      let answered = false;
       let text = '';
       const images: string[] = [];
       const outputs: OutputFile[] = [];
@@ -286,6 +287,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         // If nothing followed the last run of code, the last step is the answer.
         if (!text.trim() && steps.length) text = steps.pop()!;
         paint('done');
+        answered = true;
       } catch (e) {
         cancelAnimationFrame(frame);
         if (abort.signal.aborted) paint('stopped');
@@ -296,6 +298,21 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         setBusy(false);
         if (title) await nameNew(conversationId, title);
         void refresh(); // new title, order and budget
+        // A new conversation starts out named after its first message; once it
+        // has an answer, the model names it for what it is about.
+        if (title && answered && live.current.model && (asked.text.trim() || text.trim())) {
+          void api
+            .title(session, live.current.model, asked.text.trim() || title, text)
+            .then(async (better) => {
+              if (!better || better === title) return;
+              // Leave a name the user gave it meanwhile alone.
+              if (live.current.conversations.find((c) => c.id === conversationId)?.title !== title) return;
+              await api.rename(session, conversationId, better);
+              setConversations((list) => list.map((c) => (c.id === conversationId && c.title === title ? { ...c, title: better } : c)));
+              void refresh(); // the budget, after the naming request
+            })
+            .catch(() => {}); // the first-message title stays
+        }
       }
     },
     [session, refresh, onSignedOut, nameNew],

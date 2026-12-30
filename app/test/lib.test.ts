@@ -107,3 +107,14 @@ describe('groupByRecency', () => {
     expect(groupByRecency([], Date.now())).toEqual([]);
   });
 });
+
+describe('cleanTitle', () => {
+  it('strips what models wrap a title in', async () => {
+    const { cleanTitle } = await import('../src/lib/api');
+    expect(cleanTitle('"Caching approaches compared."')).toBe('Caching approaches compared');
+    expect(cleanTitle('\n**Tiêu đề:** Gộp sáu tệp Excel\n\nGiải thích…')).toBe('Gộp sáu tệp Excel');
+    expect(cleanTitle('# Title: Coffee exports in 2026')).toBe('Coffee exports in 2026');
+    expect(cleanTitle('  \n ')).toBeNull();
+    expect(cleanTitle('x'.repeat(200))!.length).toBe(80);
+  });
+});
