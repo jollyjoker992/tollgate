@@ -51,7 +51,7 @@ export function SignIn({ onSignIn, notice }: { onSignIn: (session: Session) => v
         {error && <p className="error" role="alert">{error}</p>}
         <button className="primary" type="submit" disabled={checking}>{checking ? t.checking : t.signIn}</button>
         <p className="hint">{t.keyKept}</p>
-        <LanguageSwitch full />
+        <LanguageSwitch />
       </form>
     </main>
   );

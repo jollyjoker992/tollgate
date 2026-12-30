@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { DocFile } from '../lib/documents';
 import { useStrings } from '../lib/i18n';
+import { isSendKey, useSettings } from '../lib/settings';
 import type { ChatMessage } from '../lib/types';
 import { sizeOf } from './Composer';
 import { EditIcon, FileIcon, RetryIcon } from './Icons';
@@ -51,6 +52,7 @@ function Images({ message, onZoom }: { message: ChatMessage; onZoom: (url: strin
 
 function Editor({ initial, onSave, onCancel }: { initial: string; onSave: (text: string) => void; onCancel: () => void }) {
   const t = useStrings();
+  const { sendKey } = useSettings();
   const [text, setText] = useState(initial);
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -70,7 +72,7 @@ function Editor({ initial, onSave, onCancel }: { initial: string; onSave: (text:
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Escape') onCancel();
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && text.trim()) {
+          if (isSendKey(e, sendKey) && text.trim()) {
             e.preventDefault();
             onSave(text.trim());
           }

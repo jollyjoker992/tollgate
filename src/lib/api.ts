@@ -68,6 +68,18 @@ export const api = {
   me: (s: Session) => json<Me>(s, '/v1/me'),
   models: async (s: Session) => (await json<{ data: Model[] }>(s, '/v1/models')).data,
   conversations: async (s: Session) => (await json<{ conversations: ConversationMeta[] }>(s, '/v1/conversations?limit=200')).conversations,
+  /** Every conversation, however many there are, newest first. */
+  allConversations: async (s: Session): Promise<ConversationMeta[]> => {
+    const all: ConversationMeta[] = [];
+    for (let before: number | null = null; ; ) {
+      const page: { conversations: ConversationMeta[]; next_before: number | null } = await json(s, `/v1/conversations?limit=200${before ? `&before=${before}` : ''}`);
+      all.push(...page.conversations);
+      before = page.next_before;
+      if (!before) return all;
+    }
+  },
+  /** One conversation as stored, with files as references (for export). */
+  stored: (s: Session, id: string) => json<StoredConversation>(s, `/v1/conversations/${encodeURIComponent(id)}`),
   /** One conversation with its files in place, so it can be shown and continued. */
   conversation: (s: Session, id: string) => json<StoredConversation>(s, `/v1/conversations/${encodeURIComponent(id)}?files=inline`),
   rename: (s: Session, id: string, title: string) =>

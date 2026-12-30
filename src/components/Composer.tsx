@@ -2,6 +2,7 @@ import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref
 import { MAX_DOCS, MAX_TOTAL_DOC_CHARS, readDocument, type DocFile } from '../lib/documents';
 import { strings, useStrings, type Strings } from '../lib/i18n';
 import { MAX_IMAGES, prepareImage } from '../lib/images';
+import { isSendKey, useSettings } from '../lib/settings';
 import type { Model } from '../lib/types';
 import { AttachIcon, CloseIcon, FileIcon, SendIcon, StopIcon } from './Icons';
 
@@ -33,6 +34,7 @@ export const sizeOf = (text: string, t: Strings): string => {
 
 export function Composer({ ref, models, model, busy, disabled, onModel, onSend, onStop, onProblem }: Props) {
   const t = useStrings();
+  const { sendKey } = useSettings();
   const [text, setText] = useState('');
   const [images, setImages] = useState<string[]>([]);
   const [docs, setDocs] = useState<DocFile[]>([]);
@@ -138,8 +140,8 @@ export function Composer({ ref, models, model, busy, disabled, onModel, onSend, 
           }
         }}
         onKeyDown={(e) => {
-          // Enter sends; Shift+Enter makes a new line. Not while an input method is composing.
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+          // Which key sends is the user's choice; never while an input method is composing.
+          if (isSendKey(e, sendKey)) {
             e.preventDefault();
             submit();
           }

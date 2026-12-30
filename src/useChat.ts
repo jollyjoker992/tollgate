@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, streamChat } from './lib/api';
 import { strings } from './lib/i18n';
 import { assistantMessage, fromWire, toHistory, userMessage } from './lib/messages';
+import { settings } from './lib/settings';
 import { lastModel, rememberModel } from './lib/storage';
 import type { DocFile } from './lib/documents';
-import type { ChatMessage, ConversationMeta, Me, Model, Session } from './lib/types';
+import type { ChatMessage, ConversationMeta, Me, Model, Session, WireMessage } from './lib/types';
 
 const message = (e: unknown): string => (e instanceof Error && e.message ? e.message : strings().somethingWrong);
 
@@ -27,8 +28,27 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
   const [wantedModel, setWantedModel] = useState<string | null>(null);
 
   // The latest values, for callbacks that outlive the render they were made in.
-  const live = useRef({ messages, activeId, model, busy, abort: null as AbortController | null, opens: 0 });
-  Object.assign(live.current, { messages, activeId, model, busy });
+  const live = useRef({
+    messages, activeId, model, busy, models,
+    abort: null as AbortController | null,
+    opens: 0,
+    /**
+     * The open conversation's system message (the user's custom instructions
+     * as they were when it started). Sent back unchanged every turn, so the
+     * gateway sees the same conversation and later edits to the instructions
+     * only reach new chats.
+     */
+    system: null as WireMessage | null,
+  });
+  Object.assign(live.current, { messages, activeId, model, busy, models });
+
+  /** The model a new chat starts with: the chosen default if there is one and it is still available. */
+  const startingModel = (available: Model[]): string => {
+    const has = (id: string) => Boolean(id) && available.some((m) => m.id === id);
+    const preferred = settings().defaultModel;
+    const last = lastModel();
+    return has(preferred) ? preferred : has(last) ? last : (available[0]?.id ?? '');
+  };
 
   const fail = useCallback(
     (e: unknown) => {
@@ -57,8 +77,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         setMe(who);
         setConversations(list);
         setModels(available);
-        const saved = lastModel();
-        setModelState((current) => current || (available.some((m) => m.id === saved) ? saved : (available[0]?.id ?? '')));
+        setModelState((current) => current || startingModel(available));
       } catch (e) {
         if (!cancelled) fail(e);
       } finally {
@@ -91,6 +110,9 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
     setOpening(false);
     setNotice(null);
     setWantedModel(null);
+    live.current.system = null;
+    const preferred = settings().defaultModel;
+    if (preferred && live.current.models.some((m) => m.id === preferred)) setModelState(preferred);
   }, []);
 
   const open = useCallback(
@@ -104,6 +126,8 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       try {
         const stored = await api.conversation(session, id);
         if (token !== live.current.opens) return;
+        const first = stored.messages[0]?.message;
+        live.current.system = first?.role === 'system' ? first : null;
         setMessages(
           stored.messages.map((m) => fromWire(m.message, m.model, m.complete !== false)).filter((m): m is ChatMessage => m !== null),
         );
@@ -171,7 +195,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         await streamChat(session, {
           conversationId,
           model: live.current.model,
-          messages: toHistory(history),
+          messages: [...(live.current.system ? [live.current.system] : []), ...toHistory(history)],
           signal: abort.signal,
           onText: (chunk) => {
             text += chunk;
@@ -207,6 +231,8 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       let title: string | undefined;
       if (!id) {
         id = crypto.randomUUID();
+        const instructions = settings().instructions.trim();
+        live.current.system = instructions ? { role: 'system', content: instructions } : null;
         title = (text.replace(/\s+/g, ' ').slice(0, 80) || files.map((f) => f.name).join(', ').slice(0, 80) || strings().imageTitle).trim();
         setActiveId(id);
         const placeholder: ConversationMeta = { id, title, model: now.model, message_count: 0, updated_at: Date.now() };
@@ -263,7 +289,15 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
     [session, fail, newChat],
   );
 
+  /** After the user deletes everything: an empty app, with fresh numbers. */
+  const startAfresh = useCallback(() => {
+    newChat();
+    setConversations([]);
+    void refresh();
+  }, [newChat, refresh]);
+
   return {
+    startAfresh,
     me, models, model, setModel, conversations, loaded,
     activeId, messages, opening, busy, notice, dismissNotice: () => setNotice(null), setNotice,
     newChat, open, send, stop, retry, edit, rename, remove,

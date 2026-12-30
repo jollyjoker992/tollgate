@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { ChatScreen } from './components/ChatScreen';
 import { SignIn } from './components/SignIn';
+import { forgetPersonalSettings } from './lib/settings';
 import { loadSession, saveSession } from './lib/storage';
 import type { Session } from './lib/types';
 
@@ -16,6 +17,7 @@ export function App() {
 
   const signOut = useCallback((message?: string) => {
     saveSession(null);
+    forgetPersonalSettings();
     setWhy(message ?? null);
     setSession(null);
     history.replaceState(null, '', '#/');

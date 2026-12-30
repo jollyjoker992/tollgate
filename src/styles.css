@@ -25,8 +25,9 @@
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 
+/* Dark: when the system is dark and the user has not chosen light, or when the user chose dark. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #151615;
     --panel: #0f100f;
     --raised: #1e201f;
@@ -49,6 +50,32 @@
     --hl-title: #8ab8f5;
   }
 }
+:root[data-theme="dark"] {
+  --bg: #151615;
+  --panel: #0f100f;
+  --raised: #1e201f;
+  --hover: #272a28;
+  --line: #2f3331;
+  --text: #ebece8;
+  --muted: #9a9d97;
+  --accent: #52c4b4;
+  --accent-text: #06211d;
+  --bubble: #1f3530;
+  --code-bg: #1b1d1c;
+  --warn: #f0b45c;
+  --danger: #ff8a80;
+  --danger-soft: #3b1b18;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 28px rgb(0 0 0 / 0.35);
+  --hl-keyword: #d49bea;
+  --hl-string: #8fd4a4;
+  --hl-number: #f0b45c;
+  --hl-comment: #868983;
+  --hl-title: #8ab8f5;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-size="small"] { font-size: 13.5px; }
+:root[data-size="large"] { font-size: 17px; }
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; }
@@ -127,7 +154,9 @@ button.ghost:hover:not(:disabled) { color: var(--text); background: var(--hover)
 .budget-fill { height: 100%; background: var(--accent); border-radius: 3px; }
 .budget.warn .budget-fill { background: var(--warn); }
 .budget.bad .budget-fill { background: var(--danger); }
-.account { display: flex; align-items: center; gap: 9px; }
+.account { display: flex; align-items: center; gap: 9px; width: 100%; padding: 6px; border: 0; background: none; border-radius: 8px; text-align: left; color: var(--muted); }
+.account.active { background: var(--hover); }
+.account .account-name { color: var(--text); }
 .avatar { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: var(--accent-text); font-weight: 650; font-size: 13px; }
 .account-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
 
@@ -265,4 +294,49 @@ button.ghost:hover:not(:disabled) { color: var(--text); background: var(--hover)
 .languages { display: flex; justify-content: center; gap: 4px; margin-top: 2px; }
 .languages button { border: 0; background: none; padding: 4px 10px; font-weight: 450; color: var(--muted); }
 .languages button.current { color: var(--text); font-weight: 650; }
-button.ghost.language-toggle { width: auto; padding: 0 7px; font-size: 12px; font-weight: 650; letter-spacing: 0.03em; }
+
+/* ---- settings ---- */
+.settings { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; }
+.settings-head, .settings-body { width: min(44rem, 100%); margin: 0 auto; padding-inline: 20px; }
+.settings-head { display: flex; align-items: center; gap: 10px; padding-block: 18px 6px; }
+.settings-head h1 { font-size: 24px; font-weight: 650; letter-spacing: -0.02em; }
+.settings-body { display: flex; flex-direction: column; gap: 26px; padding-block: 14px 56px; }
+.settings-section h2 { font-size: 12.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin: 0 0 8px 4px; }
+.settings-card { background: var(--raised); border: 1px solid var(--line); border-radius: 12px; }
+.settings-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 13px 16px; border-bottom: 1px solid var(--line); }
+.settings-row:last-child { border-bottom: 0; }
+.settings-row.stacked { flex-direction: column; align-items: stretch; gap: 10px; }
+.settings-label { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.settings-label > span { font-weight: 550; }
+.settings-label small { color: var(--muted); font-size: 13px; line-height: 1.45; }
+.settings-control { flex: none; max-width: 60%; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.settings-row.stacked .settings-control { max-width: none; align-items: stretch; }
+.settings select { padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised); max-width: 100%; cursor: pointer; }
+.settings textarea { width: 100%; resize: vertical; min-height: 96px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); line-height: 1.5; outline: none; }
+.settings textarea:focus { border-color: var(--accent); }
+.settings-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.settings-meta .saved { color: var(--accent); min-height: 1em; }
+.settings-note { padding: 0 16px 13px; color: var(--muted); font-size: 13.5px; }
+.settings code { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.choice { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); }
+.choice button { border: 0; background: none; padding: 5px 12px; border-radius: 7px; font-weight: 500; color: var(--muted); }
+.choice button.on { background: var(--raised); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / 0.12); }
+.model-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.model-list code { padding: 3px 8px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); }
+button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
+button.danger:hover:not(:disabled) { background: var(--danger-soft); }
+button.danger.solid { background: var(--danger); border-color: var(--danger); color: var(--bg); }
+button.danger.solid:hover:not(:disabled) { background: var(--danger); filter: brightness(1.08); }
+.confirm { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.keys { display: inline-flex; gap: 4px; }
+kbd { font: 12px var(--mono); padding: 2px 7px; border-radius: 6px; border: 1px solid var(--line); border-bottom-width: 2px; background: var(--panel); }
+.chat-head.floating { position: absolute; top: 0; left: 0; z-index: 2; }
+.chat[hidden] { display: none; }
+@media (max-width: 760px) {
+  .settings-head, .settings-body { padding-inline: 12px; }
+  .settings-head { padding-left: 52px; }
+  .settings-row { flex-direction: column; align-items: stretch; gap: 10px; }
+  .settings-control { max-width: none; align-items: stretch; }
+  .choice { display: flex; }
+  .choice button { flex: 1 1 auto; padding-inline: 8px; white-space: nowrap; }
+}

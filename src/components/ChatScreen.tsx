@@ -7,10 +7,12 @@ import { useChat } from '../useChat';
 import { Composer, type ComposerHandle } from './Composer';
 import { CloseIcon, DownIcon, PlusIcon, SidebarIcon } from './Icons';
 import { MessageView } from './MessageView';
+import { Settings } from './Settings';
 import { Sidebar } from './Sidebar';
 
 const NARROW = '(max-width: 760px)';
 const ROUTE = /^#\/c\/([A-Za-z0-9_-]{8,64})$/;
+const SETTINGS = '#/settings';
 
 const hasFiles = (e: DragEvent) => [...e.dataTransfer.types].includes('Files');
 
@@ -22,6 +24,7 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
   const [sidebar, setSidebar] = useState(() => sidebarOpen() && !window.matchMedia(NARROW).matches);
   const [zoom, setZoom] = useState<string | null>(null);
   const [viewing, setViewing] = useState<DocFile | null>(null);
+  const [inSettings, setInSettings] = useState(() => window.location.hash === SETTINGS);
   const [dropping, setDropping] = useState(false);
   const composer = useRef<ComposerHandle>(null);
 
@@ -38,6 +41,10 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
   current.current = activeId;
   useEffect(() => {
     const follow = () => {
+      // Settings sits over the open conversation without closing it.
+      const settings = window.location.hash === SETTINGS;
+      setInSettings(settings);
+      if (settings) return;
       const id = ROUTE.exec(window.location.hash)?.[1] ?? null;
       if (id === current.current) return;
       if (id) void open(id);
@@ -59,14 +66,24 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
   }, [activeId]);
 
   const goNew = useCallback(() => {
-    if (current.current === null) newChat();
-    else window.location.hash = '#/';
+    if (current.current === null && window.location.hash !== SETTINGS) newChat();
+    else {
+      if (current.current === null) newChat();
+      window.location.hash = '#/';
+    }
     closeIfNarrow();
     composer.current?.focus();
   }, [newChat]);
   const goTo = (id: string) => {
     window.location.hash = `#/c/${id}`;
     closeIfNarrow();
+  };
+  const openSettings = () => {
+    window.location.hash = SETTINGS;
+    closeIfNarrow();
+  };
+  const closeSettings = () => {
+    window.location.hash = current.current ? `#/c/${current.current}` : '#/';
   };
 
   // ---- keep the newest text in view, unless the reader has scrolled up ----
@@ -104,6 +121,7 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
         if (zoom) setZoom(null);
         else if (viewing) setViewing(null);
         else if (busy) stop();
+        else if (window.location.hash === SETTINGS) closeSettings();
       }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
@@ -116,8 +134,8 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
 
   const title = chat.conversations.find((c) => c.id === activeId)?.title?.trim();
   useEffect(() => {
-    document.title = title ? `${title} · parley` : 'parley';
-  }, [title]);
+    document.title = inSettings ? `${t.settings} · parley` : title ? `${title} · parley` : 'parley';
+  }, [title, inSettings, t]);
 
   const empty = !activeId && !messages.length;
   const lastKey = messages.at(-1)?.key;
@@ -135,12 +153,25 @@ export function ChatScreen({ session, onSignOut }: { session: Session; onSignOut
           onOpen={goTo}
           onRename={chat.rename}
           onRemove={chat.remove}
-          onSignOut={() => onSignOut()}
+          onSettings={openSettings}
+          settingsOpen={inSettings}
           onCollapse={() => toggleSidebar(false)}
         />
       )}
 
+      {inSettings && (
+        <main className="chat">
+          {!sidebar && (
+            <header className="chat-head floating">
+              <button type="button" className="ghost" data-action="show-sidebar" onClick={() => toggleSidebar(true)} aria-label={t.showSidebar} title={t.showSidebar}><SidebarIcon /></button>
+            </header>
+          )}
+          <Settings session={session} me={chat.me} models={chat.models} onClose={closeSettings} onSignOut={() => onSignOut()} onDeletedAll={chat.startAfresh} />
+        </main>
+      )}
+
       <main
+        hidden={inSettings}
         className={`chat${dropping ? ' dropping' : ''}`}
         onDragOver={(e) => { if (hasFiles(e)) { e.preventDefault(); setDropping(true); } }}
         onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false); }}

@@ -2,8 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStrings, type Strings } from '../lib/i18n';
 import { groupByRecency } from '../lib/time';
 import type { ConversationMeta, Me } from '../lib/types';
-import { MoreIcon, PlusIcon, SearchIcon, SidebarIcon, SignOutIcon } from './Icons';
-import { LanguageSwitch } from './LanguageSwitch';
+import { GearIcon, MoreIcon, PlusIcon, SearchIcon, SidebarIcon } from './Icons';
 
 interface Props {
   conversations: ConversationMeta[];
@@ -14,7 +13,8 @@ interface Props {
   onOpen: (id: string) => void;
   onRename: (id: string, title: string) => void;
   onRemove: (id: string) => void;
-  onSignOut: () => void;
+  onSettings: () => void;
+  settingsOpen: boolean;
   onCollapse: () => void;
 }
 
@@ -109,7 +109,7 @@ function Row({ conversation, active, onOpen, onRename, onRemove }: {
   );
 }
 
-export function Sidebar({ conversations, loaded, activeId, me, onNew, onOpen, onRename, onRemove, onSignOut, onCollapse }: Props) {
+export function Sidebar({ conversations, loaded, activeId, me, onNew, onOpen, onRename, onRemove, onSettings, settingsOpen, onCollapse }: Props) {
   const t = useStrings();
   const [query, setQuery] = useState('');
   const groups = useMemo(() => {
@@ -135,7 +135,7 @@ export function Sidebar({ conversations, loaded, activeId, me, onNew, onOpen, on
             <h2>{t[group.label]}</h2>
             <ul>
               {group.items.map((c) => (
-                <Row key={c.id} conversation={c} active={c.id === activeId} onOpen={() => onOpen(c.id)} onRename={(title) => onRename(c.id, title)} onRemove={() => onRemove(c.id)} />
+                <Row key={c.id} conversation={c} active={c.id === activeId && !settingsOpen} onOpen={() => onOpen(c.id)} onRename={(title) => onRename(c.id, title)} onRemove={() => onRemove(c.id)} />
               ))}
             </ul>
           </section>
@@ -146,12 +146,11 @@ export function Sidebar({ conversations, loaded, activeId, me, onNew, onOpen, on
       {me && (
         <div className="sidebar-foot">
           <Budget me={me} t={t} />
-          <div className="account">
+          <button type="button" className={`account${settingsOpen ? ' active' : ''}`} data-action="settings" onClick={onSettings} aria-label={`${t.settings}: ${me.name}`} title={t.settings} aria-current={settingsOpen ? 'page' : undefined}>
             <span className="avatar" aria-hidden="true">{me.name.trim().charAt(0).toUpperCase() || '?'}</span>
-            <span className="account-name" title={me.name}>{me.name}</span>
-            <LanguageSwitch />
-            <button type="button" className="ghost" data-action="sign-out" onClick={onSignOut} aria-label={t.signOut} title={t.signOut}><SignOutIcon /></button>
-          </div>
+            <span className="account-name">{me.name}</span>
+            <GearIcon />
+          </button>
         </div>
       )}
     </aside>

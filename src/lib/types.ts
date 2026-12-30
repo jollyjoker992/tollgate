@@ -49,6 +49,11 @@ export interface Me {
   budget_usd: number;
   spent_usd: number;
   remaining_usd: number;
+  rpm: number;
+  max_output_tokens: number | null;
+  allowed_models: string[];
+  storage_used_bytes: number;
+  storage_limit_bytes: number;
 }
 
 export interface Session {

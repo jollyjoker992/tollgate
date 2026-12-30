@@ -22,6 +22,8 @@ Conversations, files, models and budgets all come from the gateway.
   reply, or edit an earlier message and continue from there.
 - **Budget:** what is left of this month's budget is always visible.
 - **Vietnamese and English.** Vietnamese is the default; see [Languages](#languages).
+- **Settings:** language, appearance, text size, default model, send key,
+  custom instructions, usage and limits, export and delete; see [Settings](#settings).
 - **Light and dark** follow the system; narrow screens get a slide-over sidebar.
 
 Keys: Enter sends, Shift+Enter makes a new line, Esc stops a reply,
@@ -58,10 +60,32 @@ seen. Clicking an attached document shows exactly the text the model received.
 Files are read in the browser. Scripts and code are only ever read as text;
 nothing attached is run.
 
+## Settings
+
+Opened from the account name at the bottom of the sidebar (address `#/settings`).
+
+| Section | What it holds |
+|---|---|
+| General | Language; appearance (match system, light, dark); text size for messages. |
+| Chat | Model for new chats; which key sends (Enter, or Ctrl/Cmd+Enter); custom instructions. |
+| Usage this month | Budget and file storage used; rate and reply-length limits; models the key may use. |
+| Your data | Export every chat as one JSON file; delete every chat (after a confirmation). |
+| Account | Name, server, the key (masked), and sign out. |
+| Keyboard shortcuts | The keys, following the chosen send key. |
+
+- **Custom instructions** are sent as the system message of each new chat. A
+  chat keeps the instructions it started with: changing them later reaches
+  new chats only, so a stored conversation is never rewritten.
+- **Where settings live:** in the browser, per device. Signing out clears the
+  key, the custom instructions and the default model, and keeps the language
+  and the look.
+- **Export** holds messages and their details; attached images are left out
+  (they appear as references).
+
 ## Languages
 
 The interface is in Vietnamese by default, with English one click away: on the
-sign-in screen, and from the `EN` / `VI` button beside the account name. The
+sign-in screen, and in Settings. The
 choice is remembered in the browser and applies at once, without a reload.
 
 All text lives in `src/lib/i18n.ts`, one entry per piece of text and language.
