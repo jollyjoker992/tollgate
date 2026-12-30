@@ -223,9 +223,16 @@ User fields: `name`, `email`, `status` (`active`/`disabled`), `monthly_budget_us
   model's prices. While a request is in flight, an estimate is held against the
   budget, so parallel requests cannot overspend. A request is admitted while any
   budget remains, so the last one can overshoot by at most its own cost.
-- **Streaming.** The stream passes through untouched; a copy is read for the
-  final usage report. If a stream is cut before that report arrives, output is
-  estimated from the text sent and the log row is marked `complete = 0`.
+- **Streaming.** The stream passes through untouched and is read on the way
+  for the vendor's final usage report.
+- **Stopping.** If the client goes away during a streamed reply (an app's Stop
+  button, a closed tab, a dropped connection), the gateway ends the vendor
+  call too, so the model stops generating and stops costing. The vendor's
+  usage report never arrives in that case, so what was received is charged by
+  estimate (four characters to a token; a flat amount per inline file), the
+  log row is marked `complete = 0`, and a stored conversation keeps the
+  partial reply marked `complete: false`. A request that is not streamed
+  cannot be stopped part-way.
 - **Output cap.** `max_tokens` above the user's or model's cap is lowered to it.
 - **Cache writes** are charged at one rate; Anthropic's 1-hour cache writes cost
   more upstream than is charged here.

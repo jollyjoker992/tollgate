@@ -7,7 +7,7 @@ import { upstreamHeaders, upstreamUrl } from './providers';
 import { quotaFor } from './quota';
 import { ReplyCollector, replyFromBody, type Reply } from './transcript';
 import type { Api, AppEnv, ModelRow } from './types';
-import { StreamMeter, usageFromBody, ZERO_USAGE, type Usage } from './usage';
+import { estimateTokens, StreamMeter, usageFromBody, ZERO_USAGE, type Usage } from './usage';
 
 type Ctx = Context<AppEnv>;
 
@@ -117,7 +117,7 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
 
   const prepared = await prepare(c, api);
   if (prepared instanceof Response) return prepared;
-  const { body, bytes, model } = prepared;
+  const { body, model } = prepared;
 
   // Conversation storage is opt-in per request, by header.
   const conversationId = c.req.header(CONVERSATION_HEADER) ?? null;
@@ -144,8 +144,9 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
 
   const requestId = newId('req');
   const quota = quotaFor(c.env, user.id);
+  const inputEstimate = estimateTokens(body);
   const estimate = costMicro(
-    { input: Math.ceil(bytes / 4), output: Math.min(maxOutput, RESERVE_OUTPUT_TOKENS), cacheRead: 0, cacheWrite: 0 },
+    { input: inputEstimate, output: Math.min(maxOutput, RESERVE_OUTPUT_TOKENS), cacheRead: 0, cacheWrite: 0 },
     model,
   );
   const admitted = await quota.reserve({ id: requestId, budget: user.monthly_budget_micro, rpm: user.rpm, estimate });
@@ -192,10 +193,13 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
   const settle = (status: number, usage: Usage, complete: boolean, reply: Reply | null = null) =>
     c.executionCtx.waitUntil(finish(status, usage, complete, reply).catch((e) => console.error('settle failed', requestId, e)));
 
+  // Aborting this ends the vendor call, which is how a client's Stop reaches the model.
+  const vendorCall = new AbortController();
   let upstream: Response;
   try {
     upstream = await fetch(upstreamUrl(c.env, model.provider, api), {
       method: 'POST',
+      signal: vendorCall.signal,
       headers: upstreamHeaders(c.env, model.provider, c.req.raw.headers),
       body: JSON.stringify(body),
     });
@@ -214,29 +218,53 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
   }
 
   if (upstream.body && (upstream.headers.get('content-type') ?? '').includes('text/event-stream')) {
-    // One copy goes to the client untouched; the other is read here for the
-    // usage report. Reading our copy to the end keeps the count exact even if
-    // the client disconnects part-way.
-    const [toClient, toMeter] = upstream.body.tee();
+    // The stream is passed through untouched and read on the way for the
+    // vendor's usage report and, if the conversation is stored, the reply.
+    //
+    // If the client goes away (Stop in an app, a closed tab, a dropped
+    // connection), the vendor call is ended too, so the model stops generating
+    // and stops costing. The vendor's final usage report never arrives then:
+    // what was received is charged, with output (and, where the vendor had not
+    // reported it yet, input) estimated, and the record marked incomplete.
+    const reader = upstream.body.getReader();
     const collector = conversationId !== null ? new ReplyCollector(api) : null;
     const meter = new StreamMeter(api, collector ? (event) => collector.event(event) : undefined);
-    c.executionCtx.waitUntil(
-      (async () => {
-        const reader = toMeter.getReader();
+
+    let settled = false;
+    let release!: () => void;
+    c.executionCtx.waitUntil(new Promise<void>((resolve) => (release = resolve)));
+    const settleStream = async () => {
+      if (settled) return;
+      settled = true;
+      const { usage, complete } = meter.result();
+      if (!complete && !usage.input && !usage.cacheRead && !usage.cacheWrite) usage.input = inputEstimate;
+      await finish(upstream.status, usage, complete, collector?.result() ?? null).catch((e) => console.error('settle failed', requestId, e));
+      release();
+    };
+
+    const passThrough = new ReadableStream<Uint8Array>({
+      async pull(controller) {
         try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
+          const { done, value } = await reader.read();
+          if (!done) {
             meter.push(value);
+            controller.enqueue(value);
+            return;
           }
+          controller.close();
         } catch (e) {
           console.error('stream read failed', requestId, e);
+          controller.error(e);
         }
-        const { usage, complete } = meter.result();
-        await finish(upstream.status, usage, complete, collector?.result() ?? null).catch((e) => console.error('settle failed', requestId, e));
-      })(),
-    );
-    return new Response(toClient, { status: upstream.status, headers });
+        await settleStream();
+      },
+      async cancel() {
+        vendorCall.abort();
+        await reader.cancel().catch(() => {});
+        await settleStream();
+      },
+    });
+    return new Response(passThrough, { status: upstream.status, headers });
   }
 
   const text = await upstream.text();

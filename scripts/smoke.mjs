@@ -23,7 +23,7 @@ execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tollgate', '--loc
   env: { ...process.env, CI: '1' },
 });
 
-const { server: upstream, seen } = await startFakeUpstream(UPSTREAM_PORT);
+const { server: upstream, seen, cutOff } = await startFakeUpstream(UPSTREAM_PORT);
 const vars = {
   ADMIN_TOKEN: ADMIN,
   ANTHROPIC_API_KEY: 'vendor-anthropic',
@@ -603,6 +603,71 @@ try {
     await send('conv-again-1', [imageMsg], again.key);
     await stored(6000, again.key);
     assert.equal((await file(imageId, again.key)).status, 200);
+  });
+
+  // ---- stopping a reply ---------------------------------------------------------
+
+  await check('when the client stops, the vendor call is ended and the partial reply is charged and stored', async () => {
+    const stopper = await newUser('Stopper');
+    /** Starts a slow streamed reply, reads a little, then hangs up like an app's Stop button. */
+    const startAndStop = async (path, body, conv) => {
+      const abort = new AbortController();
+      const res = await fetch(base + path, {
+        method: 'POST', signal: abort.signal,
+        headers: { 'x-api-key': stopper.key, 'content-type': 'application/json', [CONV]: conv },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 200);
+      const reader = res.body.getReader();
+      let got = '';
+      while (!got.includes('piece-4')) got += new TextDecoder().decode((await reader.read()).value);
+      abort.abort();
+      return res.headers.get('x-tollgate-request-id');
+    };
+    const row = async (id) => {
+      for (let i = 0; i < 60; i++) {
+        const found = (await call('GET', `/admin/usage?user_id=${stopper.id}`, { admin: true })).json.usage.find((r) => r.id === id);
+        if (found) return found;
+        await sleep(100);
+      }
+      assert.fail(`no usage row for ${id}`);
+    };
+
+    const before = cutOff.length;
+    const started = Date.now();
+    const m = await row(await startAndStop('/v1/messages', msg({ stream: true, messages: [user('slow')] }), 'conv-stop-msg'));
+    const c = await row(await startAndStop('/v1/chat/completions', { model: 'openai/gpt-test', stream: true, messages: [user('slow')] }, 'conv-stop-chat'));
+    assert.ok(Date.now() - started < 3500, 'settled well before the 2 s streams would have ended on their own, twice');
+    assert.deepEqual(cutOff.slice(before), ['/v1/messages', '/chat/completions'], 'the vendor saw both calls cut off');
+
+    // Anthropic reports input up front, so only output is estimated; the chat API reports nothing until the end.
+    assert.deepEqual([m.complete, m.input_tokens, m.status], [0, 100, 200]);
+    assert.ok(m.output_tokens >= 10 && m.output_tokens < 50, `output estimated from the text received, got ${m.output_tokens}`);
+    assert.equal(c.complete, 0);
+    assert.ok(c.input_tokens > 0 && c.input_tokens < 100, `input estimated from the request, got ${c.input_tokens}`);
+    assert.ok(c.output_tokens >= 10 && c.output_tokens < 50);
+    assert.ok(m.cost_micro > 0 && c.cost_micro > 0);
+
+    for (const conv of ['conv-stop-msg', 'conv-stop-chat']) {
+      const stored = await conversation(conv, 2, stopper.key);
+      const reply = stored.messages[1];
+      assert.equal(reply.complete, false);
+      assert.equal(reply.stop_reason, null);
+      const text = typeof reply.message.content === 'string' ? reply.message.content : reply.message.content[0].text;
+      assert.match(text, /^piece-0 piece-1 /);
+      assert.doesNotMatch(text, /piece-39/, 'the rest was never generated');
+    }
+    const me = (await call('GET', '/v1/me', { key: stopper.key })).json;
+    assert.ok(Math.abs(me.spent_usd - (m.cost_micro + c.cost_micro) / 1e6) < 1e-9, 'the budget holds exactly what was charged, nothing left reserved');
+    assert.equal((await call('GET', `/admin/users/${stopper.id}`, { admin: true })).json.usage.reserved_usd, 0);
+  });
+
+  await check('a reply that is not stopped still streams to the end with exact usage', async () => {
+    const patient = await newUser('Patient');
+    const res = await call('POST', '/v1/chat/completions', { key: patient.key, body: { model: 'openai/gpt-test', stream: true, messages: [user('slow')] } });
+    assert.match(res.text, /piece-39 /);
+    assert.match(res.text, /\[DONE\]/);
+    await spent(patient.key, 0.0002);
   });
 
   // ---- admin page --------------------------------------------------------------

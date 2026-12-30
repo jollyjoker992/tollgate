@@ -127,3 +127,21 @@ export class StreamMeter {
     }
   }
 }
+
+/** Tokens assumed for an inline image or other base64 payload, whose size says little about its cost. */
+const INLINE_FILE_TOKENS = 1600;
+const INLINE_PAYLOAD = /^(data:[^;,]{1,100};base64,|[A-Za-z0-9+/=]{4096,}$)/;
+
+/**
+ * A rough token count for a request body, used to hold budget while a request
+ * runs and to charge a stream that was stopped before the vendor reported
+ * usage. Text counts four characters to a token; inline files a flat amount.
+ */
+export function estimateTokens(value: unknown): number {
+  if (typeof value === 'string') {
+    return INLINE_PAYLOAD.test(value.length > 4200 ? value.slice(0, 4200) : value) ? INLINE_FILE_TOKENS : Math.ceil(value.length / 4);
+  }
+  if (Array.isArray(value)) return value.reduce((sum: number, item) => sum + estimateTokens(item), 0);
+  if (value && typeof value === 'object') return Object.values(value).reduce((sum: number, item) => sum + estimateTokens(item), 0);
+  return 0;
+}

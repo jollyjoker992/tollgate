@@ -10,6 +10,10 @@ const drawingUrl = `data:image/png;base64,${DRAWING.toString('base64')}`;
 
 export function startFakeUpstream(port) {
   const seen = [];
+  /** Paths of slow streams the caller hung up on before they finished. */
+  const cutOff = [];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const lastText = (body) => { const c = body.messages?.at(-1)?.content; return typeof c === 'string' ? c : ''; };
 
   const server = http.createServer(async (req, res) => {
     let raw = '';
@@ -26,6 +30,28 @@ export function startFakeUpstream(port) {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(value));
     };
+
+    // "slow": 40 pieces of text, one every 50 ms, so a test can stop part-way.
+    if (lastText(body) === 'slow' && body.stream) {
+      let finished = false;
+      res.on('close', () => { if (!finished) cutOff.push(req.url); });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const anthropic = req.url === '/v1/messages';
+      const send = (e) => res.write(`data: ${JSON.stringify(e)}\n\n`);
+      if (anthropic) {
+        send({ type: 'message_start', message: { id: 'msg_slow', model: 'claude-test-0001', usage: { input_tokens: USAGE.input, output_tokens: 1 } } });
+        send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+      }
+      for (let i = 0; i < 40 && !res.destroyed; i++) {
+        send(anthropic ? { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `piece-${i} ` } } : { id: 'chatcmpl-slow', model: 'gpt-test-0001', choices: [{ delta: { content: `piece-${i} ` } }] });
+        await sleep(50);
+      }
+      if (res.destroyed) return;
+      if (anthropic) { send({ type: 'content_block_stop', index: 0 }); send({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: USAGE.output } }); send({ type: 'message_stop' }); }
+      else { send({ id: 'chatcmpl-slow', choices: [{ delta: {}, finish_reason: 'stop' }] }); send({ choices: [], usage: { prompt_tokens: USAGE.input, completion_tokens: USAGE.output } }); res.write('data: [DONE]\n\n'); }
+      finished = true;
+      return res.end();
+    }
 
     if (body.model === 'boom') return json(500, { type: 'error', error: { type: 'api_error', message: 'boom' } });
 
@@ -76,5 +102,5 @@ export function startFakeUpstream(port) {
     json(404, { error: 'fake upstream: no such route' });
   });
 
-  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve({ server, seen })));
+  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve({ server, seen, cutOff })));
 }

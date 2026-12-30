@@ -93,3 +93,20 @@ describe('costMicro', () => {
     expect(costMicro({ input: 1, output: 0, cacheRead: 0, cacheWrite: 0 }, { ...sonnet, input_price: 0.1 })).toBe(1);
   });
 });
+
+describe('estimateTokens', () => {
+  it('counts four characters of text to a token, across a whole request body', async () => {
+    const { estimateTokens } = await import('../src/usage');
+    expect(estimateTokens({ model: 'abcd', messages: [{ role: 'user', content: 'x'.repeat(400) }] })).toBe(1 + 1 + 100);
+    expect(estimateTokens({ max_tokens: 1000, stream: true })).toBe(0);
+  });
+
+  it('counts an inline image as a flat amount, not by its size', async () => {
+    const { estimateTokens } = await import('../src/usage');
+    const big = 'A'.repeat(2_000_000);
+    expect(estimateTokens({ url: `data:image/png;base64,${big}` })).toBe(1600);
+    expect(estimateTokens({ type: 'base64', data: big })).toBe(2 + 1600); // "base64" itself is 6 characters
+    // Long ordinary text is still counted by length.
+    expect(estimateTokens('word '.repeat(2000))).toBe(2500);
+  });
+});
