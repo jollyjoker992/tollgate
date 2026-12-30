@@ -1,0 +1,132 @@
+import { memo, useEffect, useRef, useState } from 'react';
+import type { DocFile } from '../lib/documents';
+import type { ChatMessage } from '../lib/types';
+import { sizeOf } from './Composer';
+import { EditIcon, FileIcon, RetryIcon } from './Icons';
+import { CopyButton, Markdown } from './Markdown';
+
+interface Props {
+  message: ChatMessage;
+  isLast: boolean;
+  busy: boolean;
+  onRetry: () => void;
+  onEdit: (key: string, text: string) => void;
+  onZoom: (url: string) => void;
+  onOpenFile: (file: DocFile) => void;
+}
+
+function Files({ files, onOpen }: { files: DocFile[]; onOpen: (file: DocFile) => void }) {
+  if (!files.length) return null;
+  return (
+    <div className="files">
+      {files.map((file, i) => (
+        <button type="button" key={i} className="file-chip" onClick={() => onOpen(file)} title={`View what was read from ${file.name}`}>
+          <FileIcon />
+          <span className="doc-name">{file.name}</span>
+          <span className="doc-size">{sizeOf(file.text)}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Images({ message, onZoom }: { message: ChatMessage; onZoom: (url: string) => void }) {
+  if (!message.images.length && !message.lostImages) return null;
+  return (
+    <div className="images">
+      {message.images.map((url, i) => (
+        <button type="button" key={i} className="image" onClick={() => onZoom(url)} aria-label="View image">
+          <img src={url} alt="" loading="lazy" />
+        </button>
+      ))}
+      {message.lostImages > 0 && (
+        <span className="lost">{message.lostImages === 1 ? 'An image' : `${message.lostImages} images`} from this message is no longer stored.</span>
+      )}
+    </div>
+  );
+}
+
+function Editor({ initial, onSave, onCancel }: { initial: string; onSave: (text: string) => void; onCancel: () => void }) {
+  const [text, setText] = useState(initial);
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [text]);
+  return (
+    <div className="editor">
+      <textarea
+        ref={ref}
+        value={text}
+        rows={1}
+        autoFocus
+        aria-label="Edit message"
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') onCancel();
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && text.trim()) {
+            e.preventDefault();
+            onSave(text.trim());
+          }
+        }}
+      />
+      <div className="editor-actions">
+        <span className="hint">Sending replaces everything after this message.</span>
+        <button type="button" onClick={onCancel}>Cancel</button>
+        <button type="button" className="primary" disabled={!text.trim()} onClick={() => onSave(text.trim())}>Send</button>
+      </div>
+    </div>
+  );
+}
+
+export const MessageView = memo(function MessageView({ message, isLast, busy, onRetry, onEdit, onZoom, onOpenFile }: Props) {
+  const [editing, setEditing] = useState(false);
+
+  if (message.role === 'user') {
+    return (
+      <article className="msg user" aria-label="You">
+        <Images message={message} onZoom={onZoom} />
+        <Files files={message.files} onOpen={onOpenFile} />
+        {editing ? (
+          <Editor initial={message.text} onCancel={() => setEditing(false)} onSave={(text) => { setEditing(false); onEdit(message.key, text); }} />
+        ) : (
+          <>
+            {message.text && <div className="bubble">{message.text}</div>}
+            <div className="actions">
+              {message.text && <CopyButton text={() => message.text} label="Copy message" />}
+              {!busy && message.text && (
+                <button type="button" className="ghost" onClick={() => setEditing(true)} aria-label="Edit message" title="Edit message"><EditIcon /></button>
+              )}
+            </div>
+          </>
+        )}
+      </article>
+    );
+  }
+
+  const streaming = message.state === 'streaming';
+  return (
+    <article className={`msg assistant${streaming ? ' streaming' : ''}`} aria-label="Assistant" aria-busy={streaming}>
+      {message.text ? <Markdown text={message.text} /> : streaming && <div className="thinking" aria-label="Writing a reply"><i /><i /><i /></div>}
+      <Images message={message} onZoom={onZoom} />
+      {message.state === 'stopped' && <p className="note">{message.text ? 'Stopped.' : 'Stopped before a reply arrived.'}</p>}
+      {message.state === 'error' && (
+        <div className="failure" role="alert">
+          <span>{message.error}</span>
+          <button type="button" onClick={onRetry}>Try again</button>
+        </div>
+      )}
+      {!streaming && message.state !== 'error' && (
+        <div className="actions">
+          {message.text && <CopyButton text={() => message.text} label="Copy reply" />}
+          {isLast && !busy && (
+            <button type="button" className="ghost" onClick={onRetry} aria-label="Try again" title="Try again"><RetryIcon /></button>
+          )}
+          {message.model && <span className="model-tag">{message.model.split('/').pop()}</span>}
+        </div>
+      )}
+    </article>
+  );
+});
