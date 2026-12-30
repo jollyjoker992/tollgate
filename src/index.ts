@@ -9,7 +9,6 @@ import { microToUsd } from './pricing';
 import { countTokens, proxy } from './proxy';
 import { quotaFor } from './quota';
 import type { AppEnv, ModelRow } from './types';
-import { vault } from './vault';
 
 export { QuotaDO } from './quota';
 
@@ -74,9 +73,6 @@ app.get('/v1/me', async (c) => {
 // Stored history, for requests sent with the x-tollgate-conversation-id header.
 app.route('/v1/conversations', conversations);
 app.route('/v1/files', files);
-
-// Client-encrypted storage: the server holds only ciphertext.
-app.route('/v1/vault', vault);
 
 app.route('/admin', admin);
 

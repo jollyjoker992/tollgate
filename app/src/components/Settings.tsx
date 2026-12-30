@@ -1,19 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { changePassphrase, MIN_PASSPHRASE } from '../lib/crypto';
+import { api } from '../lib/api';
 import { LANGUAGES, setLanguage, useLanguage, useStrings } from '../lib/i18n';
 import { MAX_INSTRUCTIONS, updateSettings, useSettings, type Settings as Prefs } from '../lib/settings';
-import type { Me, Model } from '../lib/types';
-import { fetchKeyRecord, listConversations, loadConversation, removeEverything, saveKeyRecord, type Vault } from '../lib/vault';
+import type { Me, Model, Session } from '../lib/types';
 import { BackIcon } from './Icons';
 
 interface Props {
-  vault: Vault;
+  session: Session;
   me: Me | null;
   models: Model[];
   onClose: () => void;
   onSignOut: () => void;
-  /** Forgets the encryption key on this device and returns to the unlock screen. */
-  onLock: () => void;
   /** Called after every chat has been deleted, so the rest of the app can start afresh. */
   onDeletedAll: () => void;
 }
@@ -68,8 +65,7 @@ function Meter({ used, total, text }: { used: number; total: number; text: strin
   );
 }
 
-export function Settings({ vault, me, models, onClose, onSignOut, onLock, onDeletedAll }: Props) {
-  const { session } = vault;
+export function Settings({ session, me, models, onClose, onSignOut, onDeletedAll }: Props) {
   const t = useStrings();
   const prefs = useSettings();
   const language = useLanguage();
@@ -95,18 +91,12 @@ export function Settings({ vault, me, models, onClose, onSignOut, onLock, onDele
   const exportAll = async () => {
     setNote(null);
     try {
-      const list = await listConversations(vault);
+      const list = await api.allConversations(session);
       if (!list.length) return setNote({ text: t.noChatsYet, bad: false });
       const conversations = [];
       for (const [i, c] of list.entries()) {
         setWork({ kind: 'export', done: i + 1, total: list.length });
-        const found = await loadConversation(vault, c.id);
-        if (!found) continue;
-        conversations.push({
-          id: c.id, title: found.details.title, model: found.details.model, updated_at: new Date(c.updated_at).toISOString(),
-          instructions: typeof found.details.system?.content === 'string' ? found.details.system.content : null,
-          messages: found.messages.map((m) => ({ role: m.role, text: m.text, files: m.files, images: m.images.length + m.lostImages, model: m.model ?? null, complete: m.state === 'done' })),
-        });
+        conversations.push(await api.stored(session, c.id));
       }
       const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), conversations }, null, 2)], { type: 'application/json' });
       const link = document.createElement('a');
@@ -124,7 +114,7 @@ export function Settings({ vault, me, models, onClose, onSignOut, onLock, onDele
   const askDelete = async () => {
     setNote(null);
     try {
-      const count = (await listConversations(vault)).length;
+      const count = (await api.allConversations(session)).length;
       if (count) setToDelete(count);
       else setNote({ text: t.noChatsYet, bad: false });
     } catch (e) {
@@ -133,44 +123,19 @@ export function Settings({ vault, me, models, onClose, onSignOut, onLock, onDele
   };
 
   const deleteAll = async () => {
-    const total = toDelete ?? 0;
     setToDelete(null);
-    setWork({ kind: 'delete', done: total, total });
     try {
-      await removeEverything(vault);
+      const list = await api.allConversations(session);
+      for (const [i, c] of list.entries()) {
+        setWork({ kind: 'delete', done: i + 1, total: list.length });
+        await api.remove(session, c.id);
+      }
       setNote({ text: t.deletedAll, bad: false });
     } catch (e) {
       fail(e);
     } finally {
       setWork(null);
       onDeletedAll();
-    }
-  };
-
-  // ---- changing the encryption passphrase ----
-  const [changing, setChanging] = useState(false);
-  const [oldPass, setOldPass] = useState('');
-  const [newPass, setNewPass] = useState('');
-  const [newAgain, setNewAgain] = useState('');
-  const [passNote, setPassNote] = useState<{ text: string; bad: boolean } | null>(null);
-  const [passBusy, setPassBusy] = useState(false);
-  const submitPassphrase = async () => {
-    if (newPass.length < MIN_PASSPHRASE) return setPassNote({ text: t.passphraseTooShort(MIN_PASSPHRASE), bad: true });
-    if (newPass !== newAgain) return setPassNote({ text: t.passphrasesDiffer, bad: true });
-    setPassBusy(true);
-    setPassNote(null);
-    try {
-      const record = await fetchKeyRecord(session);
-      const changed = record && (await changePassphrase(record, { passphrase: oldPass }, newPass));
-      if (!changed) return setPassNote({ text: t.wrongPassphrase, bad: true });
-      await saveKeyRecord(session, changed.record);
-      setChanging(false);
-      setOldPass(''); setNewPass(''); setNewAgain('');
-      setPassNote({ text: t.passphraseChanged, bad: false });
-    } catch (e) {
-      setPassNote({ text: e instanceof Error && e.message ? e.message : t.somethingWrong, bad: true });
-    } finally {
-      setPassBusy(false);
     }
   };
 
@@ -259,29 +224,6 @@ export function Settings({ vault, me, models, onClose, onSignOut, onLock, onDele
             )}
           </Row>
           {note && <p className={`settings-note${note.bad ? ' error' : ''}`} role="status">{note.text}</p>}
-        </Section>
-
-        <Section title={t.encryption}>
-          <Row label={t.encryption} hint={<>{t.encryptionOn}<br />{t.protectLimits}</>} />
-          <Row label={t.changePassphrase} stacked={changing}>
-            {changing ? (
-              <div className="passphrase-form" data-form="passphrase">
-                <input type="password" placeholder={t.currentPassphrase} aria-label={t.currentPassphrase} value={oldPass} onChange={(e) => setOldPass(e.target.value)} autoComplete="current-password" />
-                <input type="password" placeholder={t.newPassphrase} aria-label={t.newPassphrase} value={newPass} onChange={(e) => setNewPass(e.target.value)} autoComplete="new-password" />
-                <input type="password" placeholder={t.passphraseAgain} aria-label={t.passphraseAgain} value={newAgain} onChange={(e) => setNewAgain(e.target.value)} autoComplete="new-password" />
-                <div className="confirm">
-                  <button type="button" onClick={() => { setChanging(false); setPassNote(null); }}>{t.cancel}</button>
-                  <button type="button" className="primary" data-action="save-passphrase" disabled={passBusy || !oldPass || !newPass} onClick={submitPassphrase}>{t.changePassphrase}</button>
-                </div>
-              </div>
-            ) : (
-              <button type="button" data-action="change-passphrase" onClick={() => { setChanging(true); setPassNote(null); }}>{t.changePassphrase}</button>
-            )}
-          </Row>
-          {passNote && <p className={`settings-note${passNote.bad ? ' error' : ''}`} role="status" data-note="passphrase">{passNote.text}</p>}
-          <Row label={t.lockDevice} hint={t.lockDeviceHint}>
-            <button type="button" data-action="lock" onClick={onLock}>{t.lock}</button>
-          </Row>
         </Section>
 
         <Section title={t.account}>

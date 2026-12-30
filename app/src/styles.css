@@ -405,18 +405,3 @@ kbd { font: 11.5px var(--mono); padding: 2px 6px; border-radius: 6px; border: 1p
   .choice { display: flex; }
   .choice button { flex: 1 1 auto; padding-inline: 8px; white-space: nowrap; }
 }
-
-/* ---- encryption setup and unlock ---- */
-.signin-card.gate { width: min(420px, 100%); }
-.gate h1 { font-size: 24px; }
-.gate-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
-button.link { border: 0; background: none; padding: 4px 0; color: var(--muted); font-weight: 450; text-decoration: underline; text-underline-offset: 3px; border-radius: 4px; text-align: left; }
-button.link:hover:not(:disabled) { background: none; color: var(--text); }
-.check-row { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
-.check-row input { margin-top: 3px; accent-color: var(--text); }
-.check-row span { display: flex; flex-direction: column; font-weight: 500; }
-.check-row small { color: var(--muted); font-weight: 400; font-size: 12.5px; }
-.recovery-code { display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--raised); }
-.recovery-code code { flex: 1; font-family: var(--mono); font-size: 14.5px; line-height: 1.7; letter-spacing: 0.02em; overflow-wrap: anywhere; user-select: all; }
-.passphrase-form { display: flex; flex-direction: column; gap: 8px; }
-.passphrase-form input { padding: 9px 13px; border-radius: 12px; border: 1px solid var(--line); background: var(--canvas); }

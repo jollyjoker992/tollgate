@@ -160,14 +160,7 @@ export async function deleteObjects(bucket: R2Bucket, userId: string, hashes: st
 }
 
 export async function storageUsed(db: D1Database, userId: string): Promise<number> {
-  // Plain files from stored conversations and encrypted files in the vault share one limit.
-  const row = await db
-    .prepare(
-      `SELECT (SELECT COALESCE(SUM(bytes), 0) FROM files WHERE user_id = ?1)
-            + (SELECT COALESCE(SUM(bytes), 0) FROM vault_files WHERE user_id = ?1) AS used`,
-    )
-    .bind(userId)
-    .first<{ used: number }>();
+  const row = await db.prepare('SELECT COALESCE(SUM(bytes), 0) AS used FROM files WHERE user_id = ?').bind(userId).first<{ used: number }>();
   return row?.used ?? 0;
 }
 

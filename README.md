@@ -17,8 +17,8 @@ One deployment serves three things at one address:
 client (SDK, agent, desktop app)
    │  tg_… key
    ▼
-tollgate Worker ── D1: users, keys, models, usage log, encrypted conversations
-   │            ├─ R2: encrypted files
+tollgate Worker ── D1: users, keys, models, usage log, conversations
+   │            ├─ R2: files from conversations
    │            └─ Durable Object per user: spend counter
    ▼  vendor key
 Anthropic / OpenAI / Gemini   (directly, or through Cloudflare AI Gateway)
@@ -88,7 +88,6 @@ Authenticate with a tollgate key as `x-api-key` or `Authorization: Bearer`.
 | `GET /v1/me` | This key's budget, spend, limits and file storage used. |
 | `GET /v1/conversations`, `GET|PATCH|DELETE /v1/conversations/<id>` | Stored history; see [Conversation history](#conversation-history). |
 | `GET /v1/files/<id>` | A file from a stored conversation; see [Files](#files). |
-| `/v1/vault/*` | Storage for content the client encrypted; see [Encrypted storage](#encrypted-storage-the-vault). |
 
 **Claude on `/v1/chat/completions`.** A request for an `anthropic/…` model
 is translated to Anthropic's Messages API and the answer translated back, so
@@ -124,43 +123,7 @@ Refusals use the calling API's own error shape:
 | 413 | Body larger than `MAX_BODY_BYTES` |
 | 429 | Rate limit, or remaining budget is held by in-flight requests; see `retry-after` |
 
-## Encrypted storage (the vault)
-
-The chat app stores conversations and files **encrypted on the user's device**.
-The gateway keeps them but has no key: whoever runs the deployment, or reads
-its database and bucket, sees only ciphertext.
-
-What this does and does not cover:
-
-| | |
-|---|---|
-| Stored messages, titles, custom instructions, attached files | Unreadable to the server and its admin |
-| Usage records: time, model, token counts, cost; sizes and counts of stored items | Visible to the admin |
-| A message on its way to the model | Passes through the gateway in readable form, because the model has to read it. Nothing is written, but an operator who changed the gateway's code, or logged traffic, could see it |
-| The model vendor | Sees each request, and keeps it under its own retention rules |
-
-So this is end-to-end encrypted *storage*, not an end-to-end encrypted chat
-with the model, which no gateway can offer. Two cautions for whoever deploys:
-do not route through Cloudflare AI Gateway with logging on (it would keep
-prompts in readable form), and note that the web app's code is served by the
-deployment, so its users are trusting the operator not to serve altered code.
-
-The API is plain storage for opaque values, each user reaching only their own:
-
-| Endpoint | Holds |
-|---|---|
-| `GET`, `PUT /v1/vault/key` | The user's content key, locked by their passphrase and by their recovery code. |
-| `GET /v1/vault/conversations`, `GET|PUT|PATCH|DELETE /v1/vault/conversations/<id>` | Encrypted details and messages. `PUT` takes the messages from position `keep` on and replaces what was stored there. |
-| `DELETE /v1/vault/conversations` | Deletes every conversation and file of the user. |
-| `PUT`, `GET /v1/vault/files/<id>` | Encrypted file bytes. Counted against `storage_limit_mb`; when full, the oldest files are deleted. |
-
-How the encryption works is in the app's README.
-
 ## Conversation history
-
-This is the gateway's own, **unencrypted** capture of conversations, for API
-callers that ask for it. The chat app does not use it.
-
 
 Storage is opt-in per request. Send a conversation id of your choosing
 (8-64 letters, digits, `-` or `_`; a UUID works) with a proxy request:

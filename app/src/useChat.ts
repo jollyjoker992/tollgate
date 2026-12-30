@@ -1,33 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, streamChat } from './lib/api';
-import type { DocFile } from './lib/documents';
 import { strings } from './lib/i18n';
-import { assistantMessage, toHistory, userMessage } from './lib/messages';
+import { assistantMessage, fromWire, toHistory, userMessage } from './lib/messages';
 import { settings } from './lib/settings';
 import { lastModel, rememberModel } from './lib/storage';
-import type { ChatMessage, ConversationMeta, Me, Model } from './lib/types';
-import { listConversations, loadConversation, loadDetails, removeConversation, saveConversation, saveDetails, type Details, type Vault } from './lib/vault';
+import type { DocFile } from './lib/documents';
+import type { ChatMessage, ConversationMeta, Me, Model, Session, WireMessage } from './lib/types';
 
 const message = (e: unknown): string => (e instanceof Error && e.message ? e.message : strings().somethingWrong);
 
-/** Messages worth keeping: not a failed reply, not one still being written, not an empty one. */
-const keepable = (m: ChatMessage): boolean => m.state !== 'error' && m.state !== 'streaming' && (m.role === 'user' || Boolean(m.text) || m.images.length > 0);
-
-/** What the app knows about a conversation's stored copy. */
-interface Stored {
-  details: Details;
-  /** Keys of the messages already saved, in order: what the server holds. */
-  saved: string[];
-}
-
 /**
- * All chat state for one signed-in, unlocked session: the conversation list,
- * the open conversation and its messages, the model, and the reply being
- * streamed. Conversations are stored through the vault, encrypted on this
- * device; the gateway only relays each request to the model.
+ * All chat state for one signed-in session: the conversation list, the open
+ * conversation and its messages, the model, and the reply being streamed.
  */
-export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
-  const { session } = vault;
+export function useChat(session: Session, onSignedOut: (why: string) => void) {
   const [me, setMe] = useState<Me | null>(null);
   const [models, setModels] = useState<Model[]>([]);
   const [model, setModelState] = useState('');
@@ -46,7 +32,13 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
     messages, activeId, model, busy, models,
     abort: null as AbortController | null,
     opens: 0,
-    stored: new Map<string, Stored>(),
+    /**
+     * The open conversation's system message (the user's custom instructions
+     * as they were when it started). Sent back unchanged every turn, so the
+     * gateway sees the same conversation and later edits to the instructions
+     * only reach new chats.
+     */
+    system: null as WireMessage | null,
   });
   Object.assign(live.current, { messages, activeId, model, busy, models });
 
@@ -68,19 +60,19 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
 
   const refresh = useCallback(async () => {
     try {
-      const [who, list] = await Promise.all([api.me(session), listConversations(vault)]);
+      const [who, list] = await Promise.all([api.me(session), api.conversations(session)]);
       setMe(who);
       setConversations(list);
     } catch (e) {
       fail(e);
     }
-  }, [session, vault, fail]);
+  }, [session, fail]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const [who, list, available] = await Promise.all([api.me(session), listConversations(vault), api.models(session)]);
+        const [who, list, available] = await Promise.all([api.me(session), api.conversations(session), api.models(session)]);
         if (cancelled) return;
         setMe(who);
         setConversations(list);
@@ -96,7 +88,7 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
       cancelled = true;
       live.current.abort?.abort();
     };
-  }, [session, vault, fail]);
+  }, [session, fail]);
 
   useEffect(() => {
     if (wantedModel && models.some((m) => m.id === wantedModel)) setModelState(wantedModel);
@@ -118,6 +110,7 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
     setOpening(false);
     setNotice(null);
     setWantedModel(null);
+    live.current.system = null;
     const preferred = settings().defaultModel;
     if (preferred && live.current.models.some((m) => m.id === preferred)) setModelState(preferred);
   }, []);
@@ -131,54 +124,52 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
       setNotice(null);
       setOpening(true);
       try {
-        const found = await loadConversation(vault, id);
+        const stored = await api.conversation(session, id);
         if (token !== live.current.opens) return;
-        if (!found) {
+        const first = stored.messages[0]?.message;
+        live.current.system = first?.role === 'system' ? first : null;
+        setMessages(
+          stored.messages.map((m) => fromWire(m.message, m.model, m.complete !== false)).filter((m): m is ChatMessage => m !== null),
+        );
+        setWantedModel(stored.model);
+      } catch (e) {
+        if (token !== live.current.opens) return;
+        if (e instanceof ApiError && e.status === 404) {
           setActiveId(null);
           setNotice(strings().conversationGone);
-          return;
-        }
-        live.current.stored.set(id, { details: found.details, saved: found.messages.filter(keepable).map((m) => m.key) });
-        setMessages(found.messages);
-        setWantedModel(found.details.model);
-      } catch (e) {
-        if (token === live.current.opens) fail(e);
+        } else fail(e);
       } finally {
         if (token === live.current.opens) setOpening(false);
       }
     },
-    [vault, fail],
+    [session, fail],
   );
 
   /**
-   * Saves a conversation's current messages, encrypted. Only what changed
-   * goes up: messages that are already stored, in the same order, are left.
+   * Names a conversation the app just started. The gateway's own default is
+   * the first message's text, which for a message with documents would be the
+   * documents' contents. The conversation exists only once its first turn is
+   * stored, shortly after the reply ends, so this waits for it.
    */
-  const persist = useCallback(
-    async (id: string, all: ChatMessage[]) => {
-      const record = live.current.stored.get(id);
-      if (!record) return;
-      const keep = all.filter(keepable);
-      const keys = keep.map((m) => m.key);
-      let same = 0;
-      while (same < keys.length && same < record.saved.length && keys[same] === record.saved[same]) same++;
-      try {
-        await saveConversation(vault, id, record.details, keep, same);
-        record.saved = keys;
-      } catch (e) {
-        fail(e);
+  const nameNew = useCallback(
+    async (id: string, title: string) => {
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          await api.rename(session, id, title);
+          return;
+        } catch (e) {
+          if (!(e instanceof ApiError && e.status === 404)) return;
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
       }
     },
-    [vault, fail],
+    [session],
   );
 
-  /** Streams a reply to `history` (which ends with the user's message), then saves the conversation. */
+  /** Streams a reply to `history` (which ends with the user's message). `title` names a conversation this starts. */
   const run = useCallback(
-    async (history: ChatMessage[], conversationId: string) => {
-      const record = live.current.stored.get(conversationId);
-      const used = live.current.model;
-      if (record) record.details = { ...record.details, model: used };
-      const reply = assistantMessage('', [], 'streaming', used);
+    async (history: ChatMessage[], conversationId: string, title?: string) => {
+      const reply = assistantMessage('', [], 'streaming', live.current.model);
       setMessages([...history, reply]);
       setBusy(true);
       setNotice(null);
@@ -188,12 +179,10 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
       let text = '';
       const images: string[] = [];
       let frame = 0;
-      const current = (state: ChatMessage['state'], error?: string): ChatMessage => ({ ...reply, text, images: [...images], state, error, wire: { role: 'assistant', content: text } });
-      const paint = (state: ChatMessage['state'], error?: string) => {
-        const next = current(state, error);
-        setMessages((shown) => shown.map((m) => (m.key === reply.key ? next : m)));
-        return next;
-      };
+      const paint = (state: ChatMessage['state'], error?: string) =>
+        setMessages((current) =>
+          current.map((m) => (m.key === reply.key ? { ...m, text, images: [...images], state, error, wire: { role: 'assistant', content: text } } : m)),
+        );
       // Text arrives faster than it is worth drawing: draw at most once per frame.
       const schedule = () => {
         frame ||= requestAnimationFrame(() => {
@@ -202,11 +191,11 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
         });
       };
 
-      let ended: ChatMessage | null = null;
       try {
         await streamChat(session, {
-          model: used,
-          messages: [...(record?.details.system ? [record.details.system] : []), ...toHistory(history)],
+          conversationId,
+          model: live.current.model,
+          messages: [...(live.current.system ? [live.current.system] : []), ...toHistory(history)],
           signal: abort.signal,
           onText: (chunk) => {
             text += chunk;
@@ -218,21 +207,20 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
           },
         });
         cancelAnimationFrame(frame);
-        ended = paint('done');
+        paint('done');
       } catch (e) {
         cancelAnimationFrame(frame);
-        if (abort.signal.aborted) ended = paint('stopped');
+        if (abort.signal.aborted) paint('stopped');
         else if (e instanceof ApiError && e.status === 401) onSignedOut(e.message);
-        else ended = paint('error', message(e));
+        else paint('error', message(e));
       } finally {
         if (live.current.abort === abort) live.current.abort = null;
         setBusy(false);
-        // Even when the reply failed, the question is kept.
-        if (ended) await persist(conversationId, [...history, ended]);
-        void refresh(); // order, titles and budget
+        if (title) await nameNew(conversationId, title);
+        void refresh(); // new title, order and budget
       }
     },
-    [session, refresh, onSignedOut, persist],
+    [session, refresh, onSignedOut, nameNew],
   );
 
   const send = useCallback(
@@ -240,16 +228,17 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
       const now = live.current;
       if (now.busy || !now.model || (!text && !images.length && !files.length)) return;
       let id = now.activeId;
+      let title: string | undefined;
       if (!id) {
         id = crypto.randomUUID();
-        const title = (text.replace(/\s+/g, ' ').slice(0, 80) || files.map((f) => f.name).join(', ').slice(0, 80) || strings().imageTitle).trim();
-        // Custom instructions are fixed when a chat starts, so later changes only reach new chats.
         const instructions = settings().instructions.trim();
-        now.stored.set(id, { details: { title, model: now.model, system: instructions ? { role: 'system', content: instructions } : null }, saved: [] });
+        live.current.system = instructions ? { role: 'system', content: instructions } : null;
+        title = (text.replace(/\s+/g, ' ').slice(0, 80) || files.map((f) => f.name).join(', ').slice(0, 80) || strings().imageTitle).trim();
         setActiveId(id);
-        setConversations((list) => [{ id: id!, title, model: now.model, message_count: 0, updated_at: Date.now() }, ...list]);
+        const placeholder: ConversationMeta = { id, title, model: now.model, message_count: 0, updated_at: Date.now() };
+        setConversations((list) => [placeholder, ...list]);
       }
-      void run([...now.messages.filter((m) => m.state !== 'error'), userMessage(text, images, files)], id);
+      void run([...now.messages.filter((m) => m.state !== 'error'), userMessage(text, images, files)], id, title);
     },
     [run],
   );
@@ -278,38 +267,31 @@ export function useChat(vault: Vault, onSignedOut: (why: string) => void) {
     async (id: string, title: string) => {
       setConversations((list) => list.map((c) => (c.id === id ? { ...c, title } : c)));
       try {
-        const record = live.current.stored.get(id);
-        const details = record?.details ?? (await loadDetails(vault, id));
-        if (!details) return;
-        const next = { ...details, title };
-        if (record) record.details = next;
-        await saveDetails(vault, id, next);
+        await api.rename(session, id, title);
       } catch (e) {
         fail(e);
         void refresh();
       }
     },
-    [vault, fail, refresh],
+    [session, fail, refresh],
   );
 
   const remove = useCallback(
     async (id: string) => {
       try {
-        await removeConversation(vault, id);
-        live.current.stored.delete(id);
+        await api.remove(session, id);
         setConversations((list) => list.filter((c) => c.id !== id));
         if (live.current.activeId === id) newChat();
       } catch (e) {
         fail(e);
       }
     },
-    [vault, fail, newChat],
+    [session, fail, newChat],
   );
 
   /** After the user deletes everything: an empty app, with fresh numbers. */
   const startAfresh = useCallback(() => {
     newChat();
-    live.current.stored.clear();
     setConversations([]);
     void refresh();
   }, [newChat, refresh]);

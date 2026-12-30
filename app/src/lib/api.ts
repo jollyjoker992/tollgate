@@ -2,6 +2,8 @@ import { strings } from './i18n';
 import { sseEvents } from './sse';
 import type { ConversationMeta, Me, Model, Session, WireMessage } from './types';
 
+export const CONVERSATION_HEADER = 'x-tollgate-conversation-id';
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -86,6 +88,7 @@ export const api = {
 };
 
 export interface ChatRequest {
+  conversationId: string;
   model: string;
   messages: WireMessage[];
   signal: AbortSignal;
@@ -93,15 +96,12 @@ export interface ChatRequest {
   onImage: (url: string) => void;
 }
 
-/**
- * Sends the conversation and streams the reply. Resolves when the reply is
- * complete. The gateway is not asked to store the conversation: the app keeps
- * its own encrypted copy (see vault.ts).
- */
+/** Sends the conversation and streams the reply. Resolves when the reply is complete. */
 export async function streamChat(session: Session, req: ChatRequest): Promise<void> {
   const res = await request(session, '/v1/chat/completions', {
     method: 'POST',
     signal: req.signal,
+    headers: { [CONVERSATION_HEADER]: req.conversationId },
     body: JSON.stringify({ model: req.model, messages: req.messages, stream: true }),
   });
   if (!res.body) throw new ApiError(0, strings().emptyReply);
