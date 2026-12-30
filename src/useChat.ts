@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, streamChat } from './lib/api';
+import { strings } from './lib/i18n';
 import { assistantMessage, fromWire, toHistory, userMessage } from './lib/messages';
 import { lastModel, rememberModel } from './lib/storage';
 import type { DocFile } from './lib/documents';
 import type { ChatMessage, ConversationMeta, Me, Model, Session } from './lib/types';
 
-const message = (e: unknown): string => (e instanceof Error && e.message ? e.message : 'Something went wrong.');
+const message = (e: unknown): string => (e instanceof Error && e.message ? e.message : strings().somethingWrong);
 
 /**
  * All chat state for one signed-in session: the conversation list, the open
@@ -111,7 +112,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
         if (token !== live.current.opens) return;
         if (e instanceof ApiError && e.status === 404) {
           setActiveId(null);
-          setNotice('That conversation no longer exists.');
+          setNotice(strings().conversationGone);
         } else fail(e);
       } finally {
         if (token === live.current.opens) setOpening(false);
@@ -206,7 +207,7 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       let title: string | undefined;
       if (!id) {
         id = crypto.randomUUID();
-        title = (text.replace(/\s+/g, ' ').slice(0, 80) || files.map((f) => f.name).join(', ').slice(0, 80) || 'Image').trim();
+        title = (text.replace(/\s+/g, ' ').slice(0, 80) || files.map((f) => f.name).join(', ').slice(0, 80) || strings().imageTitle).trim();
         setActiveId(id);
         const placeholder: ConversationMeta = { id, title, model: now.model, message_count: 0, updated_at: Date.now() };
         setConversations((list) => [placeholder, ...list]);

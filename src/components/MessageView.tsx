@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { DocFile } from '../lib/documents';
+import { useStrings } from '../lib/i18n';
 import type { ChatMessage } from '../lib/types';
 import { sizeOf } from './Composer';
 import { EditIcon, FileIcon, RetryIcon } from './Icons';
@@ -16,14 +17,15 @@ interface Props {
 }
 
 function Files({ files, onOpen }: { files: DocFile[]; onOpen: (file: DocFile) => void }) {
+  const t = useStrings();
   if (!files.length) return null;
   return (
     <div className="files">
       {files.map((file, i) => (
-        <button type="button" key={i} className="file-chip" onClick={() => onOpen(file)} title={`View what was read from ${file.name}`}>
+        <button type="button" key={i} className="file-chip" onClick={() => onOpen(file)} title={t.viewFile(file.name)}>
           <FileIcon />
           <span className="doc-name">{file.name}</span>
-          <span className="doc-size">{sizeOf(file.text)}</span>
+          <span className="doc-size">{sizeOf(file.text, t)}</span>
         </button>
       ))}
     </div>
@@ -31,22 +33,24 @@ function Files({ files, onOpen }: { files: DocFile[]; onOpen: (file: DocFile) =>
 }
 
 function Images({ message, onZoom }: { message: ChatMessage; onZoom: (url: string) => void }) {
+  const t = useStrings();
   if (!message.images.length && !message.lostImages) return null;
   return (
     <div className="images">
       {message.images.map((url, i) => (
-        <button type="button" key={i} className="image" onClick={() => onZoom(url)} aria-label="View image">
+        <button type="button" key={i} className="image" onClick={() => onZoom(url)} aria-label={t.viewImage}>
           <img src={url} alt="" loading="lazy" />
         </button>
       ))}
       {message.lostImages > 0 && (
-        <span className="lost">{message.lostImages === 1 ? 'An image' : `${message.lostImages} images`} from this message is no longer stored.</span>
+        <span className="lost">{t.lostImages(message.lostImages)}</span>
       )}
     </div>
   );
 }
 
 function Editor({ initial, onSave, onCancel }: { initial: string; onSave: (text: string) => void; onCancel: () => void }) {
+  const t = useStrings();
   const [text, setText] = useState(initial);
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -62,7 +66,7 @@ function Editor({ initial, onSave, onCancel }: { initial: string; onSave: (text:
         value={text}
         rows={1}
         autoFocus
-        aria-label="Edit message"
+        aria-label={t.editMessage}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Escape') onCancel();
@@ -73,20 +77,21 @@ function Editor({ initial, onSave, onCancel }: { initial: string; onSave: (text:
         }}
       />
       <div className="editor-actions">
-        <span className="hint">Sending replaces everything after this message.</span>
-        <button type="button" onClick={onCancel}>Cancel</button>
-        <button type="button" className="primary" disabled={!text.trim()} onClick={() => onSave(text.trim())}>Send</button>
+        <span className="hint">{t.editHint}</span>
+        <button type="button" onClick={onCancel}>{t.cancel}</button>
+        <button type="button" className="primary" disabled={!text.trim()} onClick={() => onSave(text.trim())}>{t.send}</button>
       </div>
     </div>
   );
 }
 
 export const MessageView = memo(function MessageView({ message, isLast, busy, onRetry, onEdit, onZoom, onOpenFile }: Props) {
+  const t = useStrings();
   const [editing, setEditing] = useState(false);
 
   if (message.role === 'user') {
     return (
-      <article className="msg user" aria-label="You">
+      <article className="msg user" aria-label={t.you}>
         <Images message={message} onZoom={onZoom} />
         <Files files={message.files} onOpen={onOpenFile} />
         {editing ? (
@@ -95,9 +100,9 @@ export const MessageView = memo(function MessageView({ message, isLast, busy, on
           <>
             {message.text && <div className="bubble">{message.text}</div>}
             <div className="actions">
-              {message.text && <CopyButton text={() => message.text} label="Copy message" />}
+              {message.text && <CopyButton text={() => message.text} label={t.copyMessage} />}
               {!busy && message.text && (
-                <button type="button" className="ghost" onClick={() => setEditing(true)} aria-label="Edit message" title="Edit message"><EditIcon /></button>
+                <button type="button" className="ghost" data-action="edit" onClick={() => setEditing(true)} aria-label={t.editMessage} title={t.editMessage}><EditIcon /></button>
               )}
             </div>
           </>
@@ -108,21 +113,21 @@ export const MessageView = memo(function MessageView({ message, isLast, busy, on
 
   const streaming = message.state === 'streaming';
   return (
-    <article className={`msg assistant${streaming ? ' streaming' : ''}`} aria-label="Assistant" aria-busy={streaming}>
-      {message.text ? <Markdown text={message.text} /> : streaming && <div className="thinking" aria-label="Writing a reply"><i /><i /><i /></div>}
+    <article className={`msg assistant${streaming ? ' streaming' : ''}`} aria-label={t.assistant} aria-busy={streaming}>
+      {message.text ? <Markdown text={message.text} /> : streaming && <div className="thinking" aria-label={t.writing}><i /><i /><i /></div>}
       <Images message={message} onZoom={onZoom} />
-      {message.state === 'stopped' && <p className="note">{message.text ? 'Stopped.' : 'Stopped before a reply arrived.'}</p>}
+      {message.state === 'stopped' && <p className="note">{message.text ? t.stopped : t.stoppedEmpty}</p>}
       {message.state === 'error' && (
         <div className="failure" role="alert">
           <span>{message.error}</span>
-          <button type="button" onClick={onRetry}>Try again</button>
+          <button type="button" onClick={onRetry}>{t.tryAgain}</button>
         </div>
       )}
       {!streaming && message.state !== 'error' && (
         <div className="actions">
-          {message.text && <CopyButton text={() => message.text} label="Copy reply" />}
+          {message.text && <CopyButton text={() => message.text} label={t.copyReply} />}
           {isLast && !busy && (
-            <button type="button" className="ghost" onClick={onRetry} aria-label="Try again" title="Try again"><RetryIcon /></button>
+            <button type="button" className="ghost" data-action="retry" onClick={onRetry} aria-label={t.tryAgain} title={t.tryAgain}><RetryIcon /></button>
           )}
           {message.model && <span className="model-tag">{message.model.split('/').pop()}</span>}
         </div>

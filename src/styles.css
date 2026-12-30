@@ -260,3 +260,9 @@ button.ghost:hover:not(:disabled) { color: var(--text); background: var(--hover)
   .row-more { display: inline-grid !important; }
   .bubble, .images { max-width: 92%; }
 }
+
+/* ---- language ---- */
+.languages { display: flex; justify-content: center; gap: 4px; margin-top: 2px; }
+.languages button { border: 0; background: none; padding: 4px 10px; font-weight: 450; color: var(--muted); }
+.languages button.current { color: var(--text); font-weight: 650; }
+button.ghost.language-toggle { width: auto; padding: 0 7px; font-size: 12px; font-weight: 650; letter-spacing: 0.03em; }

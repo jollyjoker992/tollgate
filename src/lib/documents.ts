@@ -1,3 +1,4 @@
+import { strings, type UnreadableKind } from './i18n';
 import { officeText } from './office';
 import { isZip } from './unzip';
 
@@ -25,16 +26,17 @@ const PROGRAMS = new Set([
   'so', 'dylib', 'bin', 'o', 'a', 'lib', 'elf', 'class', 'jar', 'war', 'wasm', 'iso', 'img', 'vhd', 'vmdk',
 ]);
 
-const kinds = (phrase: string, ...extensions: string[]): [string, string][] => extensions.map((ext) => [ext, phrase]);
-/** Files with no text to read, and how to name each kind. */
-const NO_TEXT = new Map<string, string>([
-  ...kinds('an archive', 'zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz'),
-  ...kinds('an audio file', 'mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac'),
-  ...kinds('a video file', 'mp4', 'mov', 'avi', 'mkv', 'webm'),
-  ...kinds('in an old Office format; save it as .docx, .xlsx or .pptx first', 'doc', 'xls', 'ppt'),
-  ...kinds('a font', 'ttf', 'otf', 'woff', 'woff2'),
-  ...kinds('a database', 'sqlite', 'db'),
-  ...kinds('a design file', 'psd', 'sketch', 'fig'),
+type NoText = UnreadableKind | 'oldOffice';
+const kinds = (kind: NoText, ...extensions: string[]): [string, NoText][] => extensions.map((ext) => [ext, kind]);
+/** Files with no text to read, by kind. */
+const NO_TEXT = new Map<string, NoText>([
+  ...kinds('archive', 'zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz'),
+  ...kinds('audio', 'mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac'),
+  ...kinds('video', 'mp4', 'mov', 'avi', 'mkv', 'webm'),
+  ...kinds('oldOffice', 'doc', 'xls', 'ppt'),
+  ...kinds('font', 'ttf', 'otf', 'woff', 'woff2'),
+  ...kinds('database', 'sqlite', 'db'),
+  ...kinds('design', 'psd', 'sketch', 'fig'),
 ]);
 
 export const extensionOf = (name: string): string => /\.([^./\\]+)$/.exec(name)?.[1]?.toLowerCase() ?? '';
@@ -72,46 +74,45 @@ export function decodeText(bytes: Uint8Array): string | null {
 
 class Refused extends Error {}
 
-/** Reads one attached file. Throws an Error whose message says why a file was refused. */
+/** Reads one attached file. Throws an Error whose message says, in the user's language, why a file was refused. */
 export async function readDocument(file: File): Promise<DocFile> {
-  const name = file.name || 'file';
+  const t = strings();
+  const name = file.name || t.thatFile;
   const ext = extensionOf(name);
-  if (PROGRAMS.has(ext)) throw new Refused(`${name} is a program or system file. Those can't be attached.`);
-  if (file.size > MAX_FILE_BYTES) throw new Refused(`${name} is larger than 20 MB.`);
-  if (file.size === 0) throw new Refused(`${name} is empty.`);
+  if (PROGRAMS.has(ext)) throw new Refused(t.isProgram(name));
+  if (file.size > MAX_FILE_BYTES) throw new Refused(t.over20Mb(name));
+  if (file.size === 0) throw new Refused(t.isEmpty(name));
 
   const bytes = new Uint8Array(await file.arrayBuffer());
-  if (isProgram(bytes)) throw new Refused(`${name} is a program or system file. Those can't be attached.`);
+  if (isProgram(bytes)) throw new Refused(t.isProgram(name));
 
   let text: string | null;
+  const kind = NO_TEXT.get(ext);
   if (starts(bytes, 0x25, 0x50, 0x44, 0x46)) {
     // %PDF
     try {
       text = await (await import('./pdf')).pdfText(bytes);
     } catch (e) {
-      const why = (e as Error)?.name === 'PasswordException' ? 'is password-protected' : 'could not be opened';
-      throw new Refused(`${name} ${why}.`);
+      throw new Refused((e as Error)?.name === 'PasswordException' ? t.pdfLocked(name) : t.cannotOpen(name));
     }
-    if (!text.trim()) throw new Refused(`${name} has no selectable text (it may be a scan). Attach images of its pages instead.`);
+    if (!text.trim()) throw new Refused(t.pdfNoText(name));
   } else if (isZip(bytes)) {
     try {
       text = await officeText(bytes);
     } catch {
-      throw new Refused(`${name} could not be opened.`);
+      throw new Refused(t.cannotOpen(name));
     }
-    if (text === null) throw new Refused(`${name} is an archive. Attach the files inside it instead.`);
-    if (!text.trim()) throw new Refused(`${name} has no text in it.`);
-  } else if (NO_TEXT.has(ext)) {
-    throw new Refused(`${name} is ${NO_TEXT.get(ext)}, which can't be read.`);
+    if (text === null) throw new Refused(t.isArchive(name));
+    if (!text.trim()) throw new Refused(t.hasNoText(name));
+  } else if (kind) {
+    throw new Refused(kind === 'oldOffice' ? t.oldOffice(name) : t.unreadable(name, kind));
   } else {
     text = decodeText(bytes);
-    if (text === null) throw new Refused(`${name} isn't a kind of file that can be read: it has no text in it.`);
+    if (text === null) throw new Refused(t.notText(name));
   }
 
   text = text.replace(/\r\n?/g, '\n').trim();
-  if (!text) throw new Refused(`${name} is empty.`);
-  if (text.length > MAX_DOC_CHARS) {
-    throw new Refused(`${name} is too long to send (${text.length.toLocaleString('en-US')} characters; the limit is ${MAX_DOC_CHARS.toLocaleString('en-US')}).`);
-  }
+  if (!text) throw new Refused(t.isEmpty(name));
+  if (text.length > MAX_DOC_CHARS) throw new Refused(t.tooLong(name, text.length, MAX_DOC_CHARS));
   return { name, text };
 }

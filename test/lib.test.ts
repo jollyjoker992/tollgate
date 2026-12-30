@@ -95,11 +95,11 @@ describe('groupByRecency', () => {
     const at = (daysAgo: number, id: string) => ({ id, title: id, model: null, message_count: 2, updated_at: now - daysAgo * 86_400_000 });
     const groups = groupByRecency([at(0, 'a'), at(0.5, 'b'), at(1, 'c'), at(3, 'd'), at(20, 'e'), at(90, 'f')], now);
     expect(groups.map((g) => [g.label, g.items.map((i) => i.id)])).toEqual([
-      ['Today', ['a', 'b']],
-      ['Yesterday', ['c']],
-      ['Previous 7 days', ['d']],
-      ['Previous 30 days', ['e']],
-      ['Older', ['f']],
+      ['today', ['a', 'b']],
+      ['yesterday', ['c']],
+      ['last7', ['d']],
+      ['last30', ['e']],
+      ['older', ['f']],
     ]);
   });
 

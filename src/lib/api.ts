@@ -1,3 +1,4 @@
+import { strings } from './i18n';
 import { sseEvents } from './sse';
 import type { ConversationMeta, Me, Model, Session, WireMessage } from './types';
 
@@ -9,12 +10,17 @@ export class ApiError extends Error {
   }
 }
 
-/** A message a person can act on, for the failures the gateway reports by status. */
+/** A message a person can act on, in their language, for the failures the gateway reports by status. */
 function explain(status: number, serverMessage: string | undefined): string {
-  if (status === 401) return 'This key is not valid any more. Sign in again.';
-  if (status === 402) return serverMessage ?? 'Your monthly budget is used up.';
-  if (status === 413) return 'That message is too large to send. Try fewer or smaller images.';
-  return serverMessage ?? `The server answered with an error (${status}).`;
+  const t = strings();
+  if (status === 401) return t.keyExpired;
+  if (status === 402) return t.budgetUsedUp;
+  if (status === 403) return t.modelNotAllowed;
+  if (status === 413) return t.messageTooLarge;
+  if (status === 429) return t.tooFast;
+  if (status >= 500) return t.serviceTrouble;
+  // Anything else is rare and specific; the server's own words are the best there is.
+  return serverMessage ?? t.serverError(status);
 }
 
 async function failure(res: Response): Promise<ApiError> {
@@ -37,7 +43,7 @@ async function request(session: Session, path: string, init: RequestInit = {}): 
     });
   } catch (e) {
     if ((e as Error).name === 'AbortError') throw e;
-    throw new ApiError(0, 'Could not reach the server. Check your connection.');
+    throw new ApiError(0, strings().unreachable);
   }
   if (!res.ok) throw await failure(res);
   return res;
@@ -86,11 +92,11 @@ export async function streamChat(session: Session, req: ChatRequest): Promise<vo
     headers: { [CONVERSATION_HEADER]: req.conversationId },
     body: JSON.stringify({ model: req.model, messages: req.messages, stream: true }),
   });
-  if (!res.body) throw new ApiError(0, 'The server sent an empty reply.');
+  if (!res.body) throw new ApiError(0, strings().emptyReply);
 
   for await (const event of sseEvents(res.body)) {
     if (event?.error) {
-      throw new ApiError(0, typeof event.error?.message === 'string' ? event.error.message : 'The model stopped with an error.');
+      throw new ApiError(0, strings().modelError);
     }
     const delta = event?.choices?.[0]?.delta;
     if (typeof delta?.content === 'string' && delta.content) req.onText(delta.content);

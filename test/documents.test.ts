@@ -1,9 +1,13 @@
 import { deflateRawSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { decodeText, isProgram, readDocument } from '../src/lib/documents';
+import { setLanguage } from '../src/lib/i18n';
 import { fromWire, userMessage } from '../src/lib/messages';
 import { docxText, officeText, sharedStrings, sheetText, slideText } from '../src/lib/office';
 import { isZip, listZip } from '../src/lib/unzip';
+
+// The refusal messages below are checked in English; test/i18n.test.ts covers Vietnamese.
+beforeAll(() => setLanguage('en'));
 
 /** A minimal ZIP writer, to build Office files for the tests. */
 function zip(files: Record<string, string>, compress = true): Uint8Array {
@@ -115,7 +119,7 @@ describe('readDocument', () => {
 
   it('refuses files with no readable text, saying what they are', async () => {
     expect(await refusal(file('song.mp3', new Uint8Array([0x49, 0x44, 0x33, 0, 0, 0xff])))).toBe("song.mp3 is an audio file, which can't be read.");
-    expect(await refusal(file('old.doc', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])))).toMatch(/old Office format; save it as \.docx/);
+    expect(await refusal(file('old.doc', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])))).toMatch(/old Office format\. Save it as \.docx/);
     expect(await refusal(file('bundle.zip', zip({ 'a.txt': 'x' })))).toMatch(/is an archive\. Attach the files inside/);
     expect(await refusal(file('mystery.dat', new Uint8Array([1, 2, 3, 0, 0xff, 0xfe, 0x80])))).toMatch(/has no text in it/);
     expect(await refusal(file('empty.txt', ''))).toMatch(/is empty/);

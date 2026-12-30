@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { MAX_DOCS, MAX_TOTAL_DOC_CHARS, readDocument, type DocFile } from '../lib/documents';
+import { strings, useStrings, type Strings } from '../lib/i18n';
 import { MAX_IMAGES, prepareImage } from '../lib/images';
 import type { Model } from '../lib/types';
 import { AttachIcon, CloseIcon, FileIcon, SendIcon, StopIcon } from './Icons';
@@ -25,12 +26,13 @@ interface Props {
 /** Bitmap images go to the model as images. SVG is text, so it is read like any other text file. */
 const isPicture = (file: File): boolean => file.type.startsWith('image/') && file.type !== 'image/svg+xml';
 
-export const sizeOf = (text: string): string => {
+export const sizeOf = (text: string, t: Strings): string => {
   const kb = text.length / 1024;
-  return kb < 1 ? `${text.length} characters` : kb < 100 ? `${kb.toFixed(1)} KB` : `${Math.round(kb)} KB`;
+  return kb < 1 ? t.characters(text.length) : kb < 100 ? `${kb.toFixed(1)} KB` : `${Math.round(kb)} KB`;
 };
 
 export function Composer({ ref, models, model, busy, disabled, onModel, onSend, onStop, onProblem }: Props) {
+  const t = useStrings();
   const [text, setText] = useState('');
   const [images, setImages] = useState<string[]>([]);
   const [docs, setDocs] = useState<DocFile[]>([]);
@@ -52,26 +54,27 @@ export function Composer({ ref, models, model, busy, disabled, onModel, onSend, 
   const addFiles = useCallback(
     async (files: Iterable<File>) => {
       const problems: string[] = [];
+      const t = strings(); // the language at the moment the files are added
       for (const file of files) {
         setReading((n) => n + 1);
         try {
           if (isPicture(file)) {
-            if (held.current.images >= MAX_IMAGES) throw new Error(`Only ${MAX_IMAGES} images fit in one message.`);
+            if (held.current.images >= MAX_IMAGES) throw new Error(t.tooManyImages(MAX_IMAGES));
             const url = await prepareImage(file);
             held.current.images++;
             setImages((current) => [...current, url]);
           } else {
-            if (held.current.docs >= MAX_DOCS) throw new Error(`Only ${MAX_DOCS} files fit in one message.`);
+            if (held.current.docs >= MAX_DOCS) throw new Error(t.tooManyFiles(MAX_DOCS));
             const doc = await readDocument(file);
             if (held.current.chars + doc.text.length > MAX_TOTAL_DOC_CHARS) {
-              throw new Error(`${doc.name} would make this message too long. Send it in a separate message.`);
+              throw new Error(t.wouldBeTooLong(doc.name));
             }
             held.current.docs++;
             held.current.chars += doc.text.length;
             setDocs((current) => [...current, doc]);
           }
         } catch (e) {
-          problems.push(e instanceof Error && e.message ? e.message : `${file.name} could not be attached.`);
+          problems.push(e instanceof Error && e.message ? e.message : t.couldNotAttach(file.name || t.thatFile));
         } finally {
           setReading((n) => n - 1);
         }
@@ -105,27 +108,27 @@ export function Composer({ ref, models, model, busy, disabled, onModel, onSend, 
         <div className="attachments">
           {images.map((url, i) => (
             <div className="attachment" key={`i${i}`}>
-              <img src={url} alt={`Image ${i + 1}`} />
-              <button type="button" aria-label={`Remove image ${i + 1}`} onClick={() => setImages((current) => current.filter((_, j) => j !== i))}><CloseIcon /></button>
+              <img src={url} alt={t.imageNumber(i + 1)} />
+              <button type="button" aria-label={t.removeImage(i + 1)} onClick={() => setImages((current) => current.filter((_, j) => j !== i))}><CloseIcon /></button>
             </div>
           ))}
           {docs.map((doc, i) => (
             <div className="attachment doc" key={`d${i}`}>
               <FileIcon />
               <span className="doc-name" title={doc.name}>{doc.name}</span>
-              <span className="doc-size">{sizeOf(doc.text)}</span>
-              <button type="button" aria-label={`Remove ${doc.name}`} onClick={() => setDocs((current) => current.filter((_, j) => j !== i))}><CloseIcon /></button>
+              <span className="doc-size">{sizeOf(doc.text, t)}</span>
+              <button type="button" aria-label={t.remove(doc.name)} onClick={() => setDocs((current) => current.filter((_, j) => j !== i))}><CloseIcon /></button>
             </div>
           ))}
-          {reading > 0 && <div className="attachment doc reading" role="status">Reading {reading === 1 ? 'file' : `${reading} files`}…</div>}
+          {reading > 0 && <div className="attachment doc reading" role="status">{t.reading(reading)}</div>}
         </div>
       )}
       <textarea
         ref={area}
         value={text}
         rows={1}
-        placeholder="Message parley"
-        aria-label="Message"
+        placeholder={t.messagePlaceholder}
+        aria-label={t.message}
         onChange={(e) => setText(e.target.value)}
         onPaste={(e) => {
           // A pasted file or screenshot is attached; pasted text goes into the box as usual.
@@ -144,16 +147,16 @@ export function Composer({ ref, models, model, busy, disabled, onModel, onSend, 
       />
       <div className="composer-bar">
         <input ref={picker} type="file" multiple hidden onChange={(e) => { void addFiles([...(e.target.files ?? [])]); e.target.value = ''; }} />
-        <button type="button" className="ghost" onClick={() => picker.current?.click()} aria-label="Attach files" title="Attach files"><AttachIcon /></button>
-        <select className="model" value={model} onChange={(e) => onModel(e.target.value)} aria-label="Model" disabled={busy || !models.length}>
-          {!models.length && <option value="">No models available</option>}
+        <button type="button" className="ghost" onClick={() => picker.current?.click()} aria-label={t.attachFiles} title={t.attachFiles}><AttachIcon /></button>
+        <select className="model" value={model} onChange={(e) => onModel(e.target.value)} aria-label={t.model} disabled={busy || !models.length}>
+          {!models.length && <option value="">{t.noModelsShort}</option>}
           {models.map((m) => <option key={m.id} value={m.id}>{m.id.split('/').pop()}</option>)}
         </select>
         <span className="spacer" />
         {busy ? (
-          <button type="button" className="send" onClick={onStop} aria-label="Stop" title="Stop (Esc)"><StopIcon /></button>
+          <button type="button" className="send" onClick={onStop} data-action="stop" aria-label={t.stop} title={t.stopHint}><StopIcon /></button>
         ) : (
-          <button type="submit" className="send" disabled={!ready} aria-label="Send" title="Send"><SendIcon /></button>
+          <button type="submit" className="send" data-action="send" disabled={!ready} aria-label={t.send} title={t.send}><SendIcon /></button>
         )}
       </div>
     </form>

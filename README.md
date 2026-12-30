@@ -21,6 +21,7 @@ Conversations, files, models and budgets all come from the gateway.
   itself, through the gateway, so it stops costing), ask again for the last
   reply, or edit an earlier message and continue from there.
 - **Budget:** what is left of this month's budget is always visible.
+- **Vietnamese and English.** Vietnamese is the default; see [Languages](#languages).
 - **Light and dark** follow the system; narrow screens get a slide-over sidebar.
 
 Keys: Enter sends, Shift+Enter makes a new line, Esc stops a reply,
@@ -56,6 +57,22 @@ seen. Clicking an attached document shows exactly the text the model received.
 
 Files are read in the browser. Scripts and code are only ever read as text;
 nothing attached is run.
+
+## Languages
+
+The interface is in Vietnamese by default, with English one click away: on the
+sign-in screen, and from the `EN` / `VI` button beside the account name. The
+choice is remembered in the browser and applies at once, without a reload.
+
+All text lives in `src/lib/i18n.ts`, one entry per piece of text and language.
+Text with a variable part is a function, so each language orders its own
+words, and numbers and dates follow each language's conventions. A test fails
+if any entry is missing or left the same in both languages. To add a
+language, add a dictionary there and list it in `LANGUAGES`.
+
+Not translated: what a model writes (it answers in the language it is asked
+in), conversation titles, and the rare error passed through from the server
+word for word.
 
 ## Run it
 

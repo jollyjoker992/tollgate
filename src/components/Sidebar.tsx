@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useStrings, type Strings } from '../lib/i18n';
 import { groupByRecency } from '../lib/time';
 import type { ConversationMeta, Me } from '../lib/types';
 import { MoreIcon, PlusIcon, SearchIcon, SidebarIcon, SignOutIcon } from './Icons';
+import { LanguageSwitch } from './LanguageSwitch';
 
 interface Props {
   conversations: ConversationMeta[];
@@ -18,16 +20,16 @@ interface Props {
 
 const usd = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
-function Budget({ me }: { me: Me }) {
+function Budget({ me, t }: { me: Me; t: Strings }) {
   const used = me.budget_usd > 0 ? Math.min(100, (me.spent_usd / me.budget_usd) * 100) : 100;
   const state = used >= 100 ? 'bad' : used >= 80 ? 'warn' : '';
   return (
-    <div className={`budget ${state}`} title={`${usd(me.spent_usd)} of ${usd(me.budget_usd)} used in ${me.period}`}>
+    <div className={`budget ${state}`} title={t.budgetTitle(usd(me.spent_usd), usd(me.budget_usd), me.period)}>
       <div className="budget-text">
-        <span>{usd(me.remaining_usd)} left</span>
-        <span className="muted">of {usd(me.budget_usd)}</span>
+        <span>{t.budgetLeft(usd(me.remaining_usd))}</span>
+        <span className="muted">{t.budgetOf(usd(me.budget_usd))}</span>
       </div>
-      <div className="budget-track" role="img" aria-label={`${Math.round(used)}% of this month's budget used`}>
+      <div className="budget-track" role="img" aria-label={t.budgetUsed(Math.round(used))}>
         <div className="budget-fill" style={{ width: `${used}%` }} />
       </div>
     </div>
@@ -41,11 +43,12 @@ function Row({ conversation, active, onOpen, onRename, onRemove }: {
   onRename: (title: string) => void;
   onRemove: () => void;
 }) {
+  const t = useStrings();
   const [menu, setMenu] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const ref = useRef<HTMLLIElement>(null);
-  const title = conversation.title?.trim() || 'New chat';
+  const title = conversation.title?.trim() || t.untitled;
 
   useEffect(() => {
     if (!menu) return;
@@ -69,7 +72,7 @@ function Row({ conversation, active, onOpen, onRename, onRemove }: {
         <input
           autoFocus
           defaultValue={title}
-          aria-label="Conversation title"
+          aria-label={t.conversationTitle}
           maxLength={200}
           onFocus={(e) => e.target.select()}
           onBlur={() => setRenaming(false)}
@@ -91,14 +94,14 @@ function Row({ conversation, active, onOpen, onRename, onRemove }: {
       <button type="button" className="row-title" onClick={onOpen} aria-current={active ? 'page' : undefined} title={title}>
         {title}
       </button>
-      <button type="button" className="row-more ghost" aria-label={`Options for ${title}`} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu((open) => !open)}>
+      <button type="button" className="row-more ghost" aria-label={t.optionsFor(title)} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu((open) => !open)}>
         <MoreIcon />
       </button>
       {menu && (
         <div className="menu" role="menu">
-          <button type="button" role="menuitem" onClick={() => { setMenu(false); setRenaming(true); }}>Rename</button>
+          <button type="button" role="menuitem" onClick={() => { setMenu(false); setRenaming(true); }}>{t.rename}</button>
           <button type="button" role="menuitem" className="danger" onClick={() => (confirming ? (setMenu(false), onRemove()) : setConfirming(true))}>
-            {confirming ? 'Click again to delete' : 'Delete'}
+            {confirming ? t.confirmDelete : t.delete}
           </button>
         </div>
       )}
@@ -107,6 +110,7 @@ function Row({ conversation, active, onOpen, onRename, onRemove }: {
 }
 
 export function Sidebar({ conversations, loaded, activeId, me, onNew, onOpen, onRename, onRemove, onSignOut, onCollapse }: Props) {
+  const t = useStrings();
   const [query, setQuery] = useState('');
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -114,21 +118,21 @@ export function Sidebar({ conversations, loaded, activeId, me, onNew, onOpen, on
   }, [conversations, query]);
 
   return (
-    <aside className="sidebar" aria-label="Conversations">
+    <aside className="sidebar" aria-label={t.conversations}>
       <div className="sidebar-head">
         <span className="brand">parley</span>
-        <button type="button" className="ghost" onClick={onCollapse} aria-label="Hide sidebar" title="Hide sidebar"><SidebarIcon /></button>
+        <button type="button" className="ghost" onClick={onCollapse} aria-label={t.hideSidebar} title={t.hideSidebar}><SidebarIcon /></button>
       </div>
-      <button type="button" className="new-chat" onClick={onNew}><PlusIcon /> New chat</button>
+      <button type="button" className="new-chat" onClick={onNew}><PlusIcon /> {t.newChat}</button>
       <label className="search">
         <SearchIcon />
-        <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search chats" aria-label="Search chats" />
+        <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t.searchChats} aria-label={t.searchChats} />
       </label>
 
       <nav className="history">
         {groups.map((group) => (
           <section key={group.label}>
-            <h2>{group.label}</h2>
+            <h2>{t[group.label]}</h2>
             <ul>
               {group.items.map((c) => (
                 <Row key={c.id} conversation={c} active={c.id === activeId} onOpen={() => onOpen(c.id)} onRename={(title) => onRename(c.id, title)} onRemove={() => onRemove(c.id)} />
@@ -136,16 +140,17 @@ export function Sidebar({ conversations, loaded, activeId, me, onNew, onOpen, on
             </ul>
           </section>
         ))}
-        {loaded && !groups.length && <p className="history-empty">{query ? 'No chats match.' : 'Your chats will appear here.'}</p>}
+        {loaded && !groups.length && <p className="history-empty">{query ? t.noMatch : t.historyEmpty}</p>}
       </nav>
 
       {me && (
         <div className="sidebar-foot">
-          <Budget me={me} />
+          <Budget me={me} t={t} />
           <div className="account">
             <span className="avatar" aria-hidden="true">{me.name.trim().charAt(0).toUpperCase() || '?'}</span>
             <span className="account-name" title={me.name}>{me.name}</span>
-            <button type="button" className="ghost" onClick={onSignOut} aria-label="Sign out" title="Sign out"><SignOutIcon /></button>
+            <LanguageSwitch />
+            <button type="button" className="ghost" data-action="sign-out" onClick={onSignOut} aria-label={t.signOut} title={t.signOut}><SignOutIcon /></button>
           </div>
         </div>
       )}

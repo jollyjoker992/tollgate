@@ -2,10 +2,12 @@ import { isValidElement, memo, useRef, useState, type ComponentProps, type React
 import ReactMarkdown from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import remarkGfm from 'remark-gfm';
+import { useStrings } from '../lib/i18n';
 import { CheckIcon, CopyIcon } from './Icons';
 
 /** A button that copies text and briefly confirms it. */
 export function CopyButton({ text, label, className = 'ghost' }: { text: () => string; label: string; className?: string }) {
+  const t = useStrings();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -17,7 +19,7 @@ export function CopyButton({ text, label, className = 'ghost' }: { text: () => s
     }
   };
   return (
-    <button type="button" className={className} onClick={copy} aria-label={copied ? 'Copied' : label} title={copied ? 'Copied' : label}>
+    <button type="button" className={className} onClick={copy} aria-label={copied ? t.copied : label} title={copied ? t.copied : label}>
       {copied ? <CheckIcon /> : <CopyIcon />}
     </button>
   );
@@ -30,12 +32,13 @@ function languageOf(children: ReactNode): string {
 }
 
 function CodeBlock({ children }: ComponentProps<'pre'>) {
+  const t = useStrings();
   const ref = useRef<HTMLPreElement>(null);
   return (
     <div className="code">
       <div className="code-head">
-        <span>{languageOf(children) || 'text'}</span>
-        <CopyButton text={() => ref.current?.innerText ?? ''} label="Copy code" />
+        <span>{languageOf(children) || t.plainText}</span>
+        <CopyButton text={() => ref.current?.innerText ?? ''} label={t.copyCode} />
       </div>
       <pre ref={ref}>{children}</pre>
     </div>
