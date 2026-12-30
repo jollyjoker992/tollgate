@@ -1,12 +1,13 @@
 import type { Context } from 'hono';
-import { mayUse, newId } from './auth';
+import { ChatStream, fromAnthropicError, fromAnthropicResponse, toAnthropicRequest } from './anthropic-chat';
+import { mayUse, newId, sha256Hex } from './auth';
 import { CONVERSATION_HEADER, CONVERSATION_ID, conversationApi, saveTurn } from './conversations';
 import { errorResponse } from './errors';
 import { costMicro, microToUsd } from './pricing';
 import { upstreamHeaders, upstreamUrl } from './providers';
 import { quotaFor } from './quota';
 import { ReplyCollector, replyFromBody, type Reply } from './transcript';
-import type { Api, AppEnv, ModelRow } from './types';
+import type { Api, AppEnv, ModelRow, Provider } from './types';
 import { estimateTokens, StreamMeter, usageFromBody, ZERO_USAGE, type Usage } from './usage';
 
 type Ctx = Context<AppEnv>;
@@ -111,6 +112,21 @@ function passBack(upstream: Headers, requestId: string): Headers {
   return headers;
 }
 
+/**
+ * Adds an opaque id for the gateway user to the vendor request, where the
+ * vendor has a field for one. Vendors use it to trace abuse to one end user
+ * instead of holding the whole account responsible. It is a hash, never a
+ * name or email, and a caller's own value is left alone.
+ */
+async function tagUser(outgoing: Record<string, any>, wire: Api, provider: Provider, userId: string): Promise<void> {
+  const opaque = async () => (await sha256Hex(`tollgate-user:${userId}`)).slice(0, 32);
+  if (wire === 'messages') {
+    if (typeof outgoing.metadata?.user_id !== 'string') outgoing.metadata = { ...(outgoing.metadata ?? {}), user_id: await opaque() };
+  } else if (provider === 'openai') {
+    if (typeof outgoing.safety_identifier !== 'string') outgoing.safety_identifier = await opaque();
+  }
+}
+
 export async function proxy(c: Ctx, api: Api): Promise<Response> {
   const started = Date.now();
   const { user, keyId } = c.get('auth');
@@ -135,12 +151,26 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
     }
   }
 
-  const maxOutput = clampOutput(api, body, model, user.max_output_tokens);
-  const stream = body.stream === true;
-  if (stream && api === 'chat') {
-    // Without this the vendor sends no token counts on a streamed response.
-    body.stream_options = { ...(body.stream_options ?? {}), include_usage: true };
+  // Claude asked for on the chat endpoint is sent through Anthropic's own
+  // Messages API and the answer translated back. `wire` is the format spoken
+  // with the vendor; `api` stays the format spoken with the caller.
+  const translate = api === 'chat' && model.provider === 'anthropic';
+  const wire: Api = translate ? 'messages' : api;
+  const callerWantsUsage = body.stream_options?.include_usage === true;
+  let outgoing = body;
+  if (translate) {
+    const translated = toAnthropicRequest(body);
+    if (!translated.ok) return errorResponse(api, 400, 'invalid_request_error', translated.message);
+    outgoing = translated.body;
   }
+
+  const maxOutput = clampOutput(wire, outgoing, model, user.max_output_tokens);
+  const stream = body.stream === true;
+  if (stream && wire === 'chat') {
+    // Without this the vendor sends no token counts on a streamed response.
+    outgoing.stream_options = { ...(outgoing.stream_options ?? {}), include_usage: true };
+  }
+  await tagUser(outgoing, wire, model.provider, user.id);
 
   const requestId = newId('req');
   const quota = quotaFor(c.env, user.id);
@@ -197,11 +227,11 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
   const vendorCall = new AbortController();
   let upstream: Response;
   try {
-    upstream = await fetch(upstreamUrl(c.env, model.provider, api), {
+    upstream = await fetch(upstreamUrl(c.env, model.provider, wire), {
       method: 'POST',
       signal: vendorCall.signal,
       headers: upstreamHeaders(c.env, model.provider, c.req.raw.headers),
-      body: JSON.stringify(body),
+      body: JSON.stringify(outgoing),
     });
   } catch (e) {
     console.error('upstream unreachable', requestId, e);
@@ -214,12 +244,14 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
 
   if (!upstream.ok) {
     settle(upstream.status, ZERO_USAGE, true);
+    if (translate) return new Response(fromAnthropicError(await upstream.text()), { status: upstream.status, headers });
     return new Response(upstream.body, { status: upstream.status, headers });
   }
 
   if (upstream.body && (upstream.headers.get('content-type') ?? '').includes('text/event-stream')) {
-    // The stream is passed through untouched and read on the way for the
-    // vendor's usage report and, if the conversation is stored, the reply.
+    // The stream is passed through (translated on the way, for Claude on the
+    // chat endpoint) and read for the vendor's usage report and, if the
+    // conversation is stored, the reply.
     //
     // If the client goes away (Stop in an app, a closed tab, a dropped
     // connection), the vendor call is ended too, so the model stops generating
@@ -227,8 +259,9 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
     // what was received is charged, with output (and, where the vendor had not
     // reported it yet, input) estimated, and the record marked incomplete.
     const reader = upstream.body.getReader();
-    const collector = conversationId !== null ? new ReplyCollector(api) : null;
-    const meter = new StreamMeter(api, collector ? (event) => collector.event(event) : undefined);
+    const chat = translate ? new ChatStream(callerWantsUsage, Math.floor(started / 1000)) : null;
+    const collector = conversationId !== null && !chat ? new ReplyCollector(api) : null;
+    const meter = new StreamMeter(wire, collector ? (event) => collector.event(event) : undefined);
 
     let settled = false;
     let release!: () => void;
@@ -238,19 +271,27 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
       settled = true;
       const { usage, complete } = meter.result();
       if (!complete && !usage.input && !usage.cacheRead && !usage.cacheWrite) usage.input = inputEstimate;
-      await finish(upstream.status, usage, complete, collector?.result() ?? null).catch((e) => console.error('settle failed', requestId, e));
+      const reply = chat ? (conversationId !== null ? chat.reply() : null) : (collector?.result() ?? null);
+      await finish(upstream.status, usage, complete, reply).catch((e) => console.error('settle failed', requestId, e));
       release();
     };
 
     const passThrough = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
-          const { done, value } = await reader.read();
-          if (!done) {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
             meter.push(value);
-            controller.enqueue(value);
-            return;
+            const out = chat ? chat.push(value) : value;
+            if (out.length) {
+              controller.enqueue(out);
+              return;
+            }
+            // Nothing to send for this piece (a keep-alive, say): read on.
           }
+          const tail = chat?.end();
+          if (tail?.length) controller.enqueue(tail);
           controller.close();
         } catch (e) {
           console.error('stream read failed', requestId, e);
@@ -267,13 +308,19 @@ export async function proxy(c: Ctx, api: Api): Promise<Response> {
     return new Response(passThrough, { status: upstream.status, headers });
   }
 
-  const text = await upstream.text();
+  let text = await upstream.text();
   let usage: Usage | null = null;
   let reply: Reply | null = null;
   try {
     const parsed = JSON.parse(text);
-    usage = usageFromBody(api, parsed);
-    if (conversationId !== null) reply = replyFromBody(api, parsed);
+    usage = usageFromBody(wire, parsed);
+    if (translate) {
+      const answer = fromAnthropicResponse(parsed, Math.floor(started / 1000));
+      text = JSON.stringify(answer.completion);
+      if (conversationId !== null) reply = answer.reply;
+    } else if (conversationId !== null) {
+      reply = replyFromBody(api, parsed);
+    }
   } catch {
     // Not JSON: leave usage and reply unknown.
   }

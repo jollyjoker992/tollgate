@@ -24,6 +24,27 @@ tollgate Worker ── D1: users, keys, models, usage log, conversations
 Anthropic / OpenAI / Gemini   (directly, or through Cloudflare AI Gateway)
 ```
 
+## Who this is for
+
+tollgate is meant to be **self-hosted for scoped use**: you deploy your own
+copy, with your own vendor API keys, for yourself, your own apps and agents,
+or a small group you know and answer for (a team, a family).
+
+- **You, with several tools.** One place for your vendor keys, one budget,
+  one usage log, and chat history that follows you between devices.
+- **Your own app or agent.** Point it at the gateway instead of at a vendor,
+  and it gets metering, limits and stored conversations.
+- **A few people you know.** Each gets their own sign-in key, budget and
+  model list, and uses the chat app.
+
+It is **not** a hosted service, and it is not meant for opening to the public
+or for selling or sharing vendor access. Doing that takes more than this
+project provides (public sign-up, terms and privacy pages, age and country
+checks) and, depending on the vendor, their approval. See the notice below.
+
+To run your own, follow [Setup](#setup): about ten minutes with a Cloudflare
+account and one vendor API key.
+
 > [!WARNING]
 > **Disclaimer: you are responsible for how you run this.**
 >
@@ -62,11 +83,25 @@ Authenticate with a tollgate key as `x-api-key` or `Authorization: Bearer`.
 |---|---|
 | `POST /v1/messages` | Anthropic Messages API, passed through unchanged (tools, thinking, caching, streaming). Model is the plain Claude id. |
 | `POST /v1/messages/count_tokens` | Anthropic token counting. Free. |
-| `POST /v1/chat/completions` | OpenAI-compatible, for any vendor. Model is `<provider>/<model>`, e.g. `openai/…`, `google/…`, `anthropic/…`. |
+| `POST /v1/chat/completions` | OpenAI-compatible, for any vendor. Model is `<provider>/<model>`, e.g. `openai/…`, `google/…`, `anthropic/…`. Claude is served through Anthropic's own API; see below. |
 | `GET /v1/models` | Models this key may use. |
 | `GET /v1/me` | This key's budget, spend, limits and file storage used. |
 | `GET /v1/conversations`, `GET|PATCH|DELETE /v1/conversations/<id>` | Stored history; see [Conversation history](#conversation-history). |
 | `GET /v1/files/<id>` | A file from a stored conversation; see [Files](#files). |
+
+**Claude on `/v1/chat/completions`.** A request for an `anthropic/…` model
+is translated to Anthropic's Messages API and the answer translated back, so
+Claude does not go through Anthropic's own OpenAI-compatible endpoint (which
+Anthropic describes as not meant for production). Text, images, PDFs (as
+`file` parts), system messages, sampling settings, stop sequences and
+streaming are covered. Tool use is not translated: use `/v1/messages` for it.
+
+**User ids for the vendor.** Each request carries an opaque id for the
+gateway user (a hash, never a name or email): `metadata.user_id` for
+Anthropic, `safety_identifier` for OpenAI. Vendors use it to trace abuse to
+one user instead of the whole account. A caller that sets its own value keeps
+it. Nothing is sent to Google, whose compatible endpoint has no documented
+field for it.
 
 An Anthropic SDK or agent needs only a base URL and key change:
 

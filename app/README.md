@@ -121,7 +121,7 @@ npm run deploy           # builds the site and deploys the Worker that serves it
 
 | Call | For |
 |---|---|
-| `POST /v1/chat/completions` (streamed) | Every reply, for every vendor. Sent with `x-tollgate-conversation-id` so the gateway stores the turn. |
+| `POST /v1/chat/completions` (streamed) | Every reply, for every vendor (the gateway translates for Claude). Sent with `x-tollgate-conversation-id` so the gateway stores the turn. |
 | `GET /v1/conversations`, `GET /v1/conversations/<id>?files=inline` | The sidebar, and opening a conversation with its images. |
 | `PATCH`, `DELETE /v1/conversations/<id>` | Rename and delete. |
 | `GET /v1/models`, `GET /v1/me` | The model picker; the name and budget. |
@@ -146,10 +146,9 @@ bytes, so this keeps a continued conversation from being rewritten in storage.
   Office files are not seen by the model; see [Files](#files).
 - **A stopped reply is charged by estimate.** Stopping ends the model call
   before the vendor reports token counts, so the gateway estimates them.
-- **Claude goes through Anthropic's OpenAI-compatible endpoint**, which
-  Anthropic describes as meant for testing and comparison, not production.
-  The sturdier route is for the gateway to translate to Anthropic's native
-  API; that is not built.
+- **PDFs are still read as text here**, even though the gateway can now pass
+  PDFs to Claude and OpenAI as files, because Gemini's compatible endpoint
+  does not document file input and one behaviour for every model is simpler.
 - **Very image-heavy conversations** (over 32 MB of images) cannot be opened
   in one read yet.
 - **Sign-in is by pasted key.** Fine for people you issue keys to; a public

@@ -622,7 +622,11 @@ try {
       assert.equal(res.status, 200);
       const reader = res.body.getReader();
       let got = '';
-      while (!got.includes('piece-4')) got += new TextDecoder().decode((await reader.read()).value);
+      while (!got.includes('piece-4')) {
+      const { done, value } = await reader.read();
+      assert.ok(!done, `the stream ended before the test could stop it: ${got.slice(0, 200)}`);
+      got += new TextDecoder().decode(value);
+    }
       abort.abort();
       return res.headers.get('x-tollgate-request-id');
     };
@@ -670,6 +674,99 @@ try {
     assert.match(res.text, /piece-39 /);
     assert.match(res.text, /\[DONE\]/);
     await spent(patient.key, 0.0002);
+  });
+
+  // ---- Claude on the chat endpoint ------------------------------------------------
+
+  await check("Claude on the chat endpoint goes through Anthropic's own API and comes back in chat form", async () => {
+    const u = await newUser('Translator');
+    const chat = (body, headers) => call('POST', '/v1/chat/completions', { key: u.key, headers, body: { model: 'anthropic/claude-test', ...body } });
+    const messages = [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }, { type: 'text', text: 'hi' }] }];
+
+    const res = await chat({ messages, temperature: 1.5, stop: 'END' }, { [CONV]: 'conv-claude-chat' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.choices, [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }]);
+    assert.deepEqual([res.json.object, res.json.id, res.json.model], ['chat.completion', 'msg_fake', 'claude-test-0001']);
+    assert.deepEqual(res.json.usage, { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, prompt_tokens_details: { cached_tokens: 0 } });
+
+    const sent = seen.at(-1);
+    assert.equal(sent.path, '/v1/messages', "Anthropic's own endpoint, not its OpenAI-compatible one");
+    assert.equal(sent.headers['x-api-key'], 'vendor-anthropic');
+    assert.equal(sent.headers['anthropic-version'], '2023-06-01');
+    assert.match(sent.body.metadata.user_id, /^[0-9a-f]{32}$/);
+    const { metadata, ...rest } = sent.body;
+    assert.deepEqual(rest, {
+      model: 'claude-test', max_tokens: 4000, system: 'Be brief.', temperature: 1, stop_sequences: ['END'],
+      messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }, { type: 'text', text: 'hi' }] }],
+    });
+    await spent(u.key, 0.0002);
+
+    // Stored as the chat conversation the caller had, with what Anthropic reported.
+    const stored = await conversation('conv-claude-chat', 3, u.key);
+    assert.equal(stored.api, 'chat');
+    assert.deepEqual(stored.messages.map((m) => m.role), ['system', 'user', 'assistant']);
+    assert.deepEqual(stored.messages[2].message, { role: 'assistant', content: 'hello' });
+    assert.deepEqual([stored.messages[2].vendor_id, stored.messages[2].stop_reason, stored.messages[2].usage.input_tokens], ['msg_fake', 'stop', 100]);
+
+    // Streamed: OpenAI chunks, ending with [DONE]; usage only when asked for.
+    const lines = (text) => text.split('\n\n').filter(Boolean).map((l) => (l === 'data: [DONE]' ? '[DONE]' : JSON.parse(l.slice(6))));
+    const plain = lines((await chat({ messages, stream: true })).text);
+    assert.deepEqual(plain.map((c) => (c === '[DONE]' ? c : c.choices[0]?.delta?.content ?? c.choices[0]?.finish_reason)), ['', 'hel', 'lo', 'stop', '[DONE]']);
+    assert.equal(seen.at(-1).body.stream, true);
+    assert.equal(seen.at(-1).body.stream_options, undefined);
+    const withUsage = lines((await chat({ messages, stream: true, stream_options: { include_usage: true } }, { [CONV]: 'conv-claude-stream' })).text);
+    assert.deepEqual(withUsage.at(-2).usage, { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, prompt_tokens_details: { cached_tokens: 0 } });
+    assert.deepEqual((await conversation('conv-claude-stream', 3, u.key)).messages[2].message, { role: 'assistant', content: 'hello' });
+    await spent(u.key, 0.0006);
+
+    // What cannot be translated is refused before the vendor is called; a vendor error comes back in chat shape.
+    const before = seen.length;
+    const tools = await chat({ messages, tools: [{ type: 'function', function: { name: 'x' } }] });
+    assert.equal(tools.status, 400);
+    assert.match(tools.json.error.message, /Use \/v1\/messages/);
+    assert.equal(seen.length, before);
+    const boom = await call('POST', '/v1/chat/completions', { key: u.key, body: { model: 'anthropic/boom', messages } });
+    assert.equal(boom.status, 500);
+    assert.deepEqual(boom.json, { error: { message: 'boom', type: 'api_error', param: null, code: 'api_error' } });
+  });
+
+  await check('stopping a Claude chat reply ends the vendor call too', async () => {
+    const u = await newUser('ClaudeStopper');
+    const before = cutOff.length;
+    const abort = new AbortController();
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST', signal: abort.signal, headers: { 'x-api-key': u.key, 'content-type': 'application/json', [CONV]: 'conv-claude-stop' },
+      body: JSON.stringify({ model: 'anthropic/claude-test', stream: true, messages: [user('slow')] }),
+    });
+    const reader = res.body.getReader();
+    let got = '';
+    while (!got.includes('piece-4')) {
+      const { done, value } = await reader.read();
+      assert.ok(!done, `the stream ended before the test could stop it: ${got.slice(0, 200)}`);
+      got += new TextDecoder().decode(value);
+    }
+    assert.match(got, /"object":"chat.completion.chunk"/);
+    abort.abort();
+    const stored = await conversation('conv-claude-stop', 2, u.key);
+    assert.deepEqual(cutOff.slice(before), ['/v1/messages']);
+    assert.equal(stored.messages[1].complete, false);
+    assert.match(stored.messages[1].message.content, /^piece-0 piece-1 /);
+    assert.doesNotMatch(stored.messages[1].message.content, /piece-39/);
+  });
+
+  await check('each vendor request carries an opaque id for the gateway user', async () => {
+    const [a, b] = [await newUser('TagA'), await newUser('TagB')];
+    const idOf = async (key, path, body) => { await call('POST', path, { key, body }); return seen.at(-1).body; };
+    const a1 = (await idOf(a.key, '/v1/messages', msg())).metadata.user_id;
+    const a2 = (await idOf(a.key, '/v1/chat/completions', { model: 'anthropic/claude-test', messages: [user('hi')] })).metadata.user_id;
+    const b1 = (await idOf(b.key, '/v1/messages', msg())).metadata.user_id;
+    assert.match(a1, /^[0-9a-f]{32}$/);
+    assert.equal(a1, a2, 'the same user gets the same id on every route');
+    assert.notEqual(a1, b1);
+    assert.ok(!a1.includes(a.id.slice(4)), 'the id is a hash, not the gateway user id');
+    assert.equal((await idOf(a.key, '/v1/chat/completions', { model: 'openai/gpt-test', messages: [user('hi')] })).safety_identifier, a1);
+    // A caller that sets its own id (an app with its own users) keeps it.
+    assert.equal((await idOf(a.key, '/v1/messages', msg({ metadata: { user_id: 'app-user-7' } }))).metadata.user_id, 'app-user-7');
   });
 
   // ---- admin page --------------------------------------------------------------

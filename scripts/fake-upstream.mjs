@@ -13,7 +13,11 @@ export function startFakeUpstream(port) {
   /** Paths of slow streams the caller hung up on before they finished. */
   const cutOff = [];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const lastText = (body) => { const c = body.messages?.at(-1)?.content; return typeof c === 'string' ? c : ''; };
+  /** The text of the last message, whether its content is a string or a list of parts. */
+  const lastText = (body) => {
+    const c = body.messages?.at(-1)?.content;
+    return typeof c === 'string' ? c : Array.isArray(c) ? c.filter((p) => p?.type === 'text').map((p) => p.text).join('') : '';
+  };
 
   const server = http.createServer(async (req, res) => {
     let raw = '';
