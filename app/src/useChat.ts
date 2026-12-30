@@ -16,6 +16,9 @@ const message = (e: unknown): string => (e instanceof Error && e.message ? e.mes
  * All chat state for one signed-in session: the conversation list, the open
  * conversation and its messages, the model, and the reply being streamed.
  */
+/** Steps are a sentence or two; text longer than this is taken to be the answer and shown as it arrives. */
+const STEP_HOLD = 280;
+
 export function useChat(session: Session, onSignedOut: (why: string) => void) {
   const [me, setMe] = useState<Me | null>(null);
   const [models, setModels] = useState<Model[]>([]);
@@ -221,11 +224,14 @@ export function useChat(session: Session, onSignedOut: (why: string) => void) {
       let sources: { url: string; title: string }[] = [];
       let working: Activity | undefined = mode === 'image' ? 'image' : undefined;
       let frame = 0;
+      // While tools are in play, fresh text may turn out to be a step rather than the answer.
+      // Hold a short opening back until that is settled, so a step never shows as the answer first.
+      const usesTools = Boolean(jobLast) || mode === 'research';
       const paint = (state: ChatMessage['state'], error?: string) =>
         setMessages((current) =>
           current.map((m) =>
             m.key === reply.key
-              ? { ...m, text, images: [...images], state, error, wire: { role: 'assistant', content: text }, outputs: outputs.length ? [...outputs] : undefined, steps: steps.length ? [...steps] : undefined, sources: sources.length ? sources : undefined, working: state === 'streaming' ? working : undefined }
+              ? { ...m, text: usesTools && state === 'streaming' && text.length < STEP_HOLD ? '' : text, images: [...images], state, error, wire: { role: 'assistant', content: text }, outputs: outputs.length ? [...outputs] : undefined, steps: steps.length ? [...steps] : undefined, sources: sources.length ? sources : undefined, working: state === 'streaming' ? working : undefined }
               : m,
           ),
         );
